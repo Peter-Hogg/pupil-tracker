@@ -9,7 +9,12 @@ from typing import Optional
 
 import numpy as np
 
-from pupil_tracker.sources import FolderReplaySource, OpenCVCameraSource, SpinnakerCameraSource
+from pupil_tracker.sources import (
+    FolderReplaySource,
+    OpenCVCameraSource,
+    SpinnakerCameraSource,
+    VideoFileSource,
+)
 from pupil_tracker.trackers import ClassicalPupilTracker, ClassicalTrackerConfig
 from pupil_tracker.triggers import MockTrigger, SerialTTLTrigger, TriggerConfig, TriggerStateMachine
 from pupil_tracker.types import ROI
@@ -30,6 +35,14 @@ def _build_source(args: argparse.Namespace):
             raise ValueError("--folder is required when --source=folder")
         return FolderReplaySource(
             folder=args.folder,
+            fps=args.fps if args.command == "gui" else 0.0,
+            loop=(args.command == "gui"),
+        )
+    if args.source == "video":
+        if not args.video:
+            raise ValueError("--video is required when --source=video")
+        return VideoFileSource(
+            video_path=args.video,
             fps=args.fps if args.command == "gui" else 0.0,
             loop=(args.command == "gui"),
         )
@@ -140,8 +153,11 @@ def main() -> int:
 
     for cmd_name in ("gui", "benchmark", "qc"):
         p = sub.add_parser(cmd_name)
-        p.add_argument("--source", choices=["folder", "opencv", "spinnaker"], default="folder")
+        p.add_argument(
+            "--source", choices=["folder", "video", "opencv", "spinnaker"], default="folder"
+        )
         p.add_argument("--folder", type=str, default=None, help="Path to image folder")
+        p.add_argument("--video", type=str, default=None, help="Path to video file (.avi/.mp4)")
         p.add_argument("--camera-index", type=int, default=0)
         p.add_argument("--fps", type=float, default=30.0)
         p.add_argument("--mode", choices=["bright", "dark"], default="bright")

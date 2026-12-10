@@ -14,6 +14,7 @@ from PyQt6 import QtCore, QtWidgets
 from pupil_tracker.pipeline import PipelinePacket, RealTimePipeline
 from pupil_tracker.sources.base import FrameSource
 from pupil_tracker.sources.folder import FolderReplaySource
+from pupil_tracker.sources.video import VideoFileSource
 from pupil_tracker.trackers.classical import ClassicalPupilTracker
 from pupil_tracker.triggers.outputs import TriggerOutput
 from pupil_tracker.triggers.state_machine import TriggerStateMachine
@@ -262,7 +263,7 @@ class PupilTrackerWindow(QtWidgets.QMainWindow):
         self._pause_btn = QtWidgets.QPushButton("Pause")
         self._pause_btn.setCheckable(True)
         self._pause_btn.toggled.connect(self._on_pause_toggled)
-        self._pause_btn.setEnabled(isinstance(self.source, FolderReplaySource))
+        self._pause_btn.setEnabled(isinstance(self.source, (FolderReplaySource, VideoFileSource)))
         btn_row.addWidget(self._pause_btn)
 
         self._reset_btn = QtWidgets.QPushButton("Reset Baseline")
@@ -334,7 +335,7 @@ class PupilTrackerWindow(QtWidgets.QMainWindow):
         self._line_off.setValue(self.trigger_sm.config.effective_threshold_off)
 
     def _on_pause_toggled(self, checked: bool) -> None:
-        if isinstance(self.source, FolderReplaySource):
+        if isinstance(self.source, (FolderReplaySource, VideoFileSource)):
             self.source.paused = checked
             self._pause_btn.setText("Resume" if checked else "Pause")
 

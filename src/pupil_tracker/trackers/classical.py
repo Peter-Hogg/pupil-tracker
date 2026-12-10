@@ -21,11 +21,12 @@ from .base import PupilTracker
 PupilMode = Literal["bright", "dark"]
 
 
-def _otsu_and_percentiles_from_hist(hist: np.ndarray, total: int) -> tuple[float, float, float, float]:
-    """Compute Otsu threshold, p10, p85, and p98 directly from a 256-bin uint8 histogram (~0.02 ms)."""
+def _otsu_and_percentiles_from_hist(hist: np.ndarray, total: int) -> tuple[float, float, float, float, float]:
+    """Compute Otsu threshold, p05, p10, p75, and p98 directly from a 256-bin uint8 histogram (~0.02 ms)."""
     cdf = np.cumsum(hist)
+    p05 = float(np.searchsorted(cdf, 0.05 * total))
     p10 = float(np.searchsorted(cdf, 0.10 * total))
-    p85 = float(np.searchsorted(cdf, 0.85 * total))
+    p75 = float(np.searchsorted(cdf, 0.75 * total))
     p98 = float(np.searchsorted(cdf, 0.98 * total))
 
     bins = np.arange(256, dtype=np.float64)
@@ -36,7 +37,7 @@ def _otsu_and_percentiles_from_hist(hist: np.ndarray, total: int) -> tuple[float
 
     valid = (w_bg > 0) & (w_fg > 0)
     if not np.any(valid):
-        return 127.0, p10, p85, p98
+        return 127.0, p05, p10, p75, p98
 
     mean_bg = np.zeros(256, dtype=np.float64)
     mean_fg = np.zeros(256, dtype=np.float64)
@@ -44,7 +45,7 @@ def _otsu_and_percentiles_from_hist(hist: np.ndarray, total: int) -> tuple[float
     mean_fg[valid] = (total_mean - cum_mean[valid]) / w_fg[valid]
     between_var = w_bg * w_fg * (mean_bg - mean_fg) ** 2
     otsu_t = float(np.argmax(between_var))
-    return otsu_t, p10, p85, p98
+    return otsu_t, p05, p10, p75, p98
 
 
 @dataclass
@@ -267,7 +268,7 @@ class ClassicalPupilTracker(PupilTracker):
             total = int(hist.sum())
             if total < 25:
                 return np.zeros_like(blurred)
-            otsu_t, p10, p85, p98 = _otsu_and_percentiles_from_hist(hist, total)
+            otsu_t, p05, p10, p75, p98 = _otsu_and_percentiles_from_hist(hist, total)
             if cfg.mode == "bright":
                 midpoint = 0.5 * (p10 + p98)
                 thresh_val = max(
@@ -276,7 +277,17 @@ class ClassicalPupilTracker(PupilTracker):
                     p10 + cfg.threshold_offset,
                 )
             else:
-                thresh_val = min(otsu_t, p85 - cfg.threshold_offset)
+                # Dark-pupil mode: separate jet-black pupil (p05) from medium-dark iris (p75),
+                # ignoring bright eyelid/glint pixels that would pull Otsu too high.
+                dark_hist = hist.copy()
+                dark_hist[180:] = 0
+                dark_tot = int(dark_hist.sum())
+                if dark_tot >= 25:
+                    d_otsu, d_p05, _, d_p75, _ = _otsu_and_percentiles_from_hist(dark_hist, dark_tot)
+                    midpoint = 0.5 * (d_p05 + d_p75)
+                    thresh_val = min(d_otsu, midpoint, d_p75 - cfg.threshold_offset)
+                else:
+                    thresh_val = min(otsu_t, p75 - cfg.threshold_offset)
 
         t_int = int(round(min(254.0, max(1.0, thresh_val))))
         ttype = cv2.THRESH_BINARY if cfg.mode == "bright" else cv2.THRESH_BINARY_INV
