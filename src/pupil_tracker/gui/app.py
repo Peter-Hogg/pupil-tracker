@@ -54,7 +54,6 @@ class PupilTrackerWindow(QtWidgets.QMainWindow):
         self._trigger_vals: deque[float] = deque(maxlen=100)
         self._total_triggers = 0
         self._cam_range_locked: Optional[tuple[int, int]] = None
-        self._mask_range_locked: Optional[tuple[int, int]] = None
         self._trace_ymax: float = 600.0
 
         self.pipeline = RealTimePipeline(
@@ -80,10 +79,7 @@ class PupilTrackerWindow(QtWidgets.QMainWindow):
         self.setCentralWidget(central)
         root_layout = QtWidgets.QHBoxLayout(central)
 
-        # --- Left: Live camera + ROI + fitted ellipse + debug mask ---
-        left_splitter = QtWidgets.QSplitter(QtCore.Qt.Orientation.Vertical)
-        root_layout.addWidget(left_splitter, stretch=3)
-
+        # --- Left: Live camera + transparent green mask overlay + ROI + fitted pupil ---
         self._cam_view = pg.PlotWidget(title="Live Stream (drag/resize yellow ROI around eye)")
         self._cam_view.setAspectLocked(True)
         self._cam_view.invertY(True)
@@ -91,6 +87,10 @@ class PupilTrackerWindow(QtWidgets.QMainWindow):
         self._cam_view.hideButtons()
         self._img_item = pg.ImageItem()
         self._cam_view.addItem(self._img_item)
+
+        self._mask_overlay_item = pg.ImageItem()
+        self._mask_overlay_item.setZValue(5)
+        self._cam_view.addItem(self._mask_overlay_item)
 
         rx, ry, rw, rh = (
             (initial_roi.x, initial_roi.y, initial_roi.w, initial_roi.h)
@@ -102,6 +102,7 @@ class PupilTrackerWindow(QtWidgets.QMainWindow):
             [rw, rh],
             pen=pg.mkPen("y", width=2),
         )
+        self._roi_widget.setZValue(10)
         self._roi_widget.sigRegionChanged.connect(self._on_roi_changed)
         self._cam_view.addItem(self._roi_widget)
         self.pipeline.set_roi(ROI(rx, ry, rw, rh))
@@ -109,23 +110,15 @@ class PupilTrackerWindow(QtWidgets.QMainWindow):
         self._eye_curve = self._cam_view.plot(
             pen=pg.mkPen("#00d4ff", width=1.2, style=QtCore.Qt.PenStyle.DashLine)
         )
+        self._eye_curve.setZValue(15)
         self._ellipse_curve = self._cam_view.plot(pen=pg.mkPen("#00ff66", width=2))
+        self._ellipse_curve.setZValue(20)
         self._center_scatter = pg.ScatterPlotItem(
             size=9, symbol="+", pen=pg.mkPen("#00ff66", width=1.5), brush=None
         )
+        self._center_scatter.setZValue(25)
         self._cam_view.addItem(self._center_scatter)
-        left_splitter.addWidget(self._cam_view)
-
-        # Debug segmentation mask view
-        self._mask_view = pg.PlotWidget(title="ROI Segmentation Mask")
-        self._mask_view.setAspectLocked(True)
-        self._mask_view.invertY(True)
-        self._mask_view.enableAutoRange(False, False)
-        self._mask_view.hideButtons()
-        self._mask_item = pg.ImageItem()
-        self._mask_view.addItem(self._mask_item)
-        left_splitter.addWidget(self._mask_view)
-        left_splitter.setSizes([520, 220])
+        root_layout.addWidget(self._cam_view, stretch=3)
 
         # --- Right: Live pupil trace + controls ---
         right_panel = QtWidgets.QVBoxLayout()
@@ -288,8 +281,13 @@ class PupilTrackerWindow(QtWidgets.QMainWindow):
         self._motion_cb.toggled.connect(self._on_motion_toggled)
         form.addWidget(self._motion_cb, 5, 3)
 
-        # Row 6: Playback & reset
+        # Row 6: Mask overlay toggle, playback & reset
         btn_row = QtWidgets.QHBoxLayout()
+        self._mask_overlay_cb = QtWidgets.QCheckBox("Mask Overlay")
+        self._mask_overlay_cb.setChecked(True)
+        self._mask_overlay_cb.toggled.connect(self._on_mask_overlay_toggled)
+        btn_row.addWidget(self._mask_overlay_cb)
+
         self._pause_btn = QtWidgets.QPushButton("Pause")
         self._pause_btn.setCheckable(True)
         self._pause_btn.toggled.connect(self._on_pause_toggled)
@@ -315,6 +313,10 @@ class PupilTrackerWindow(QtWidgets.QMainWindow):
 
     def _on_motion_toggled(self, checked: bool) -> None:
         self.pipeline.roi_follower.config.enabled = checked
+
+    def _on_mask_overlay_toggled(self, checked: bool) -> None:
+        self.tracker.config.return_debug_mask = checked
+        self._mask_overlay_item.setVisible(checked)
 
     def _sync_threshold_labels(self) -> None:
         metric = self.trigger_sm.config.metric
@@ -429,12 +431,17 @@ class PupilTrackerWindow(QtWidgets.QMainWindow):
                 self._roi_widget.blockSignals(False)
 
         m = pkt.measurement
-        if m.debug_mask is not None:
+        if self._mask_overlay_cb.isChecked() and m.debug_mask is not None and pkt.roi is not None:
             mh, mw = m.debug_mask.shape[:2]
-            if self._mask_range_locked != (mw, mh):
-                self._mask_view.setRange(xRange=(0, mw), yRange=(0, mh), padding=0.0)
-                self._mask_range_locked = (mw, mh)
-            self._mask_item.setImage(m.debug_mask, autoLevels=False, levels=(0, 255))
+            rgba = np.zeros((mh, mw, 4), dtype=np.uint8)
+            rgba[m.debug_mask > 0] = (0, 255, 100, 90)
+            self._mask_overlay_item.setImage(rgba, autoLevels=False)
+            self._mask_overlay_item.setRect(
+                QtCore.QRectF(pkt.roi.x, pkt.roi.y, pkt.roi.w, pkt.roi.h)
+            )
+            self._mask_overlay_item.setVisible(True)
+        else:
+            self._mask_overlay_item.setVisible(False)
 
         if (
             self.tracker.config.use_eyeball_mask
