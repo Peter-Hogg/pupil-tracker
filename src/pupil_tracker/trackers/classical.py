@@ -53,8 +53,9 @@ class ClassicalTrackerConfig:
     """Tunable parameters for ClassicalPupilTracker."""
 
     mode: PupilMode = "bright"  # "bright" for 2P retroreflection, "dark" for standard IR
-    use_eyeball_mask: bool = True  # Stage 1: track eyeball circle and mask out surrounding fur
+    use_eyeball_mask: bool = True  # Stage 1: track eyeball circle/ellipse and mask out surrounding fur
     eyeball_radius_fracs: tuple[float, ...] = (0.25, 0.28, 0.32, 0.38)
+    eyeball_aspect_ratio: float = 1.0  # ry / rx (1.0 = circular eye, ~0.65-0.80 = oblique almond eye)
     eyeball_mask_shrink: float = 0.82  # tight inside eyeball rim; small rim slivers rejected separately
     eyeball_glare_clip: float = 130.0  # clip bright fur glare before eyeball matched filtering
     eyeball_smooth_alpha: float = 0.45  # responsive EMA smoothing on eyeball circle
@@ -92,7 +93,7 @@ class ClassicalPupilTracker(PupilTracker):
         self._glint_age: int = 999
 
         # Preallocated / cached kernels so the hot loop does minimal allocations
-        self._kernel_cache_key: Optional[tuple[int, tuple[float, ...]]] = None
+        self._kernel_cache_key: Optional[tuple[int, float, tuple[float, ...]]] = None
         self._kernels: list[tuple[float, np.ndarray]] = []
         self._morph_cache_k: int = -1
         self._k_open: Optional[np.ndarray] = None
@@ -125,27 +126,33 @@ class ClassicalPupilTracker(PupilTracker):
             self._glint_cache_d = d
         return self._k_g_inner, self._k_g_outer
 
-    def _get_eyeball_kernels(self, roi_min_dim: int) -> list[tuple[float, np.ndarray]]:
-        key = (roi_min_dim, self.config.eyeball_radius_fracs)
+    def _get_eyeball_kernels(self, roi_ref_dim: int) -> list[tuple[float, np.ndarray]]:
+        aspect = float(np.clip(self.config.eyeball_aspect_ratio, 0.4, 1.5))
+        key = (roi_ref_dim, round(aspect, 3), self.config.eyeball_radius_fracs)
         if self._kernel_cache_key == key:
             return self._kernels
         kernels: list[tuple[float, np.ndarray]] = []
         scale = 0.25  # 4x downsampled matched-filter kernels
         for frac in self.config.eyeball_radius_fracs:
-            r_full = max(8.0, roi_min_dim * frac)
-            r = max(2.0, r_full * scale)
-            r_out = r + 2.5
-            k_rad = int(math.ceil(r_out))
-            yy, xx = np.ogrid[-k_rad : k_rad + 1, -k_rad : k_rad + 1]
-            dist2 = xx * xx + yy * yy
-            disc = dist2 <= r * r
-            ring = (dist2 > (r + 0.5) ** 2) & (dist2 <= r_out * r_out)
-            kernel = np.zeros_like(dist2, dtype=np.float32)
+            rx_full = max(8.0, roi_ref_dim * frac)
+            rx = max(2.0, rx_full * scale)
+            ry = max(2.0, rx * aspect)
+            rx_out = rx + 2.5
+            ry_out = ry + 2.5
+            kx = int(math.ceil(rx_out))
+            ky = int(math.ceil(ry_out))
+            yy, xx = np.ogrid[-ky : ky + 1, -kx : kx + 1]
+            norm_in = (xx / rx) ** 2 + (yy / ry) ** 2
+            norm_pad = (xx / (rx + 0.5)) ** 2 + (yy / (ry + 0.5)) ** 2
+            norm_out = (xx / rx_out) ** 2 + (yy / ry_out) ** 2
+            disc = norm_in <= 1.0
+            ring = (norm_pad > 1.0) & (norm_out <= 1.0)
+            kernel = np.zeros_like(norm_in, dtype=np.float32)
             if np.any(ring):
                 kernel[ring] = 1.0 / float(ring.sum())
             if np.any(disc):
                 kernel[disc] = -1.0 / float(disc.sum())
-            kernels.append((r_full, kernel))
+            kernels.append((rx_full, kernel))
         self._kernel_cache_key = key
         self._kernels = kernels
         return kernels
@@ -174,8 +181,9 @@ class ClassicalPupilTracker(PupilTracker):
         margin = max(2, int(min(sh, sw) * 0.18))
 
         best_score = -1e9
-        best_eye = (rw * 0.5, rh * 0.5, min(rw, rh) * 0.28)
-        for r_full, kernel in self._get_eyeball_kernels(min(rw, rh)):
+        ref_dim = rw if self.config.eyeball_aspect_ratio < 0.95 else min(rw, rh)
+        best_eye = (rw * 0.5, rh * 0.5, ref_dim * 0.28)
+        for r_full, kernel in self._get_eyeball_kernels(ref_dim):
             resp = cv2.filter2D(small, cv2.CV_32F, kernel, borderType=cv2.BORDER_REPLICATE)
             sub = resp[margin : sh - margin, margin : sw - margin]
             if sub.size == 0:
@@ -319,12 +327,14 @@ class ClassicalPupilTracker(PupilTracker):
                 reason="roi_too_small",
             )
 
-        # Stage 1: Track eyeball circle and build strictly-inside-eyeball mask
+        # Stage 1: Track eyeball circle/ellipse and build strictly-inside-eyeball mask
+        aspect = float(np.clip(cfg.eyeball_aspect_ratio, 0.4, 1.5))
         if cfg.use_eyeball_mask:
             ex, ey, er = self._find_eyeball(crop)
             eye_mask = np.zeros((rh, rw), dtype=np.uint8)
-            mask_r = max(6, int(round(er * cfg.eyeball_mask_shrink)))
-            cv2.circle(eye_mask, (int(round(ex)), int(round(ey))), mask_r, 255, -1)
+            rx_m = max(6, int(round(er * cfg.eyeball_mask_shrink)))
+            ry_m = max(6, int(round(er * aspect * cfg.eyeball_mask_shrink)))
+            cv2.ellipse(eye_mask, (int(round(ex)), int(round(ey))), (rx_m, ry_m), 0, 0, 360, 255, -1)
         else:
             ex, ey, er = rw * 0.5, rh * 0.5, min(rw, rh) * 0.45
             eye_mask = np.full((rh, rw), 255, dtype=np.uint8)
@@ -364,6 +374,7 @@ class ClassicalPupilTracker(PupilTracker):
                 eye_x=float(c_roi.x + ex),
                 eye_y=float(c_roi.y + ey),
                 eye_radius=float(er),
+                eye_aspect=aspect,
                 debug_mask=mask if cfg.return_debug_mask else None,
             )
 
@@ -386,6 +397,7 @@ class ClassicalPupilTracker(PupilTracker):
             eye_x=float(c_roi.x + ex),
             eye_y=float(c_roi.y + ey),
             eye_radius=float(er),
+            eye_aspect=aspect,
             debug_mask=mask if cfg.return_debug_mask else None,
         )
 

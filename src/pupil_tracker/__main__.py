@@ -57,7 +57,11 @@ def _run_benchmark(args: argparse.Namespace) -> int:
     source = _build_source(args)
     roi = _parse_roi(args.roi) or ROI(95, 75, 105, 105)
     tracker = ClassicalPupilTracker(
-        ClassicalTrackerConfig(mode=args.mode, threshold_offset=args.offset)
+        ClassicalTrackerConfig(
+            mode=args.mode,
+            threshold_offset=args.offset,
+            eyeball_aspect_ratio=args.eye_aspect,
+        )
     )
     trig_sm = TriggerStateMachine(
         TriggerConfig(
@@ -161,6 +165,7 @@ def main() -> int:
         p.add_argument("--camera-index", type=int, default=0)
         p.add_argument("--fps", type=float, default=30.0)
         p.add_argument("--mode", choices=["bright", "dark"], default="bright")
+        p.add_argument("--eye-aspect", type=float, default=1.0, help="Eyeball mask aspect ry/rx (1.0=circle, ~0.7=ellipse)")
         p.add_argument("--offset", type=float, default=12.0, help="Min contrast floor above/below iris")
         p.add_argument("--roi", type=str, default="85,60,128,128", help="ROI as x,y,w,h")
         p.add_argument(
@@ -212,7 +217,11 @@ def main() -> int:
     source = _build_source(args)
     roi = _parse_roi(args.roi)
     tracker = ClassicalPupilTracker(
-        ClassicalTrackerConfig(mode=args.mode, threshold_offset=args.offset)
+        ClassicalTrackerConfig(
+            mode=args.mode,
+            threshold_offset=args.offset,
+            eyeball_aspect_ratio=args.eye_aspect,
+        )
     )
     trig_sm = TriggerStateMachine(
         TriggerConfig(

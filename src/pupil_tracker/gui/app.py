@@ -254,13 +254,27 @@ class PupilTrackerWindow(QtWidgets.QMainWindow):
         form.addWidget(QtWidgets.QLabel("Refractory (s):"), 4, 2)
         form.addWidget(self._refrac_spin, 4, 3)
 
-        # Row 5: Motion tracking, playback & status
-        btn_row = QtWidgets.QHBoxLayout()
+        # Row 5: Eyeball mask aspect & motion tracking
+        self._eye_mask_cb = QtWidgets.QCheckBox("Eye Mask")
+        self._eye_mask_cb.setChecked(self.tracker.config.use_eyeball_mask)
+        self._eye_mask_cb.toggled.connect(self._update_tracker_cfg)
+        form.addWidget(self._eye_mask_cb, 5, 0)
+
+        self._eye_aspect_spin = QtWidgets.QDoubleSpinBox()
+        self._eye_aspect_spin.setRange(0.45, 1.25)
+        self._eye_aspect_spin.setSingleStep(0.05)
+        self._eye_aspect_spin.setValue(self.tracker.config.eyeball_aspect_ratio)
+        self._eye_aspect_spin.valueChanged.connect(self._update_tracker_cfg)
+        form.addWidget(QtWidgets.QLabel("Eye Aspect (ry/rx):"), 5, 1)
+        form.addWidget(self._eye_aspect_spin, 5, 2)
+
         self._motion_cb = QtWidgets.QCheckBox("Motion-Track ROI")
         self._motion_cb.setChecked(self.pipeline.roi_follower.config.enabled)
         self._motion_cb.toggled.connect(self._on_motion_toggled)
-        btn_row.addWidget(self._motion_cb)
+        form.addWidget(self._motion_cb, 5, 3)
 
+        # Row 6: Playback & reset
+        btn_row = QtWidgets.QHBoxLayout()
         self._pause_btn = QtWidgets.QPushButton("Pause")
         self._pause_btn.setCheckable(True)
         self._pause_btn.toggled.connect(self._on_pause_toggled)
@@ -270,7 +284,7 @@ class PupilTrackerWindow(QtWidgets.QMainWindow):
         self._reset_btn = QtWidgets.QPushButton("Reset Baseline")
         self._reset_btn.clicked.connect(self.trigger_sm.reset)
         btn_row.addWidget(self._reset_btn)
-        form.addLayout(btn_row, 5, 0, 1, 4)
+        form.addLayout(btn_row, 6, 0, 1, 4)
 
         self._status_label = QtWidgets.QLabel("Waiting for frames...")
         mono = self._status_label.font()
@@ -323,6 +337,8 @@ class PupilTrackerWindow(QtWidgets.QMainWindow):
         self.tracker.config.suppress_glint = self._glint_cb.isChecked()
         self.tracker.config.threshold_offset = float(self._offset_spin.value())
         self.tracker.config.manual_threshold = int(self._manual_thresh_spin.value())
+        self.tracker.config.use_eyeball_mask = self._eye_mask_cb.isChecked()
+        self.tracker.config.eyeball_aspect_ratio = float(self._eye_aspect_spin.value())
 
     def _update_trigger_cfg(self) -> None:
         self.trigger_sm.config.metric = self._metric_combo.currentText()  # type: ignore[assignment]
@@ -389,10 +405,16 @@ class PupilTrackerWindow(QtWidgets.QMainWindow):
                 self._mask_range_locked = (mw, mh)
             self._mask_item.setImage(m.debug_mask, autoLevels=False, levels=(0, 255))
 
-        if math.isfinite(m.eye_x) and math.isfinite(m.eye_y) and math.isfinite(m.eye_radius):
+        if (
+            self.tracker.config.use_eyeball_mask
+            and math.isfinite(m.eye_x)
+            and math.isfinite(m.eye_y)
+            and math.isfinite(m.eye_radius)
+        ):
             theta = np.linspace(0, 2.0 * math.pi, 64)
-            r_mask = m.eye_radius * self.tracker.config.eyeball_mask_shrink
-            self._eye_curve.setData(m.eye_x + r_mask * np.cos(theta), m.eye_y + r_mask * np.sin(theta))
+            rx_m = m.eye_radius * self.tracker.config.eyeball_mask_shrink
+            ry_m = rx_m * m.eye_aspect
+            self._eye_curve.setData(m.eye_x + rx_m * np.cos(theta), m.eye_y + ry_m * np.sin(theta))
         else:
             self._eye_curve.setData([], [])
 
