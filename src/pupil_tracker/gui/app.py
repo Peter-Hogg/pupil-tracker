@@ -137,8 +137,9 @@ class PupilTrackerWindow(QtWidgets.QMainWindow):
         self._zoom_view.addItem(self._zoom_mask_item)
         self._zoom_ellipse_curve = self._zoom_view.plot(pen=pg.mkPen("#00ff66", width=2))
         self._zoom_ellipse_curve.setZValue(10)
+        self._zoom_view.setVisible(False)
         left_splitter.addWidget(self._zoom_view)
-        left_splitter.setSizes([480, 260])
+        left_splitter.setSizes([520, 240])
 
         # --- Right: Live pupil trace + controls ---
         right_panel = QtWidgets.QVBoxLayout()
@@ -301,12 +302,17 @@ class PupilTrackerWindow(QtWidgets.QMainWindow):
         self._motion_cb.toggled.connect(self._on_motion_toggled)
         form.addWidget(self._motion_cb, 5, 3)
 
-        # Row 6: Mask overlay toggle, playback & reset
+        # Row 6: Mask overlay toggle, Zoom ROI view toggle, playback & reset
         btn_row = QtWidgets.QHBoxLayout()
         self._mask_overlay_cb = QtWidgets.QCheckBox("Mask Overlay")
         self._mask_overlay_cb.setChecked(True)
         self._mask_overlay_cb.toggled.connect(self._on_mask_overlay_toggled)
         btn_row.addWidget(self._mask_overlay_cb)
+
+        self._zoom_view_cb = QtWidgets.QCheckBox("Zoom ROI View")
+        self._zoom_view_cb.setChecked(False)
+        self._zoom_view_cb.toggled.connect(self._on_zoom_view_toggled)
+        btn_row.addWidget(self._zoom_view_cb)
 
         self._pause_btn = QtWidgets.QPushButton("Pause")
         self._pause_btn.setCheckable(True)
@@ -338,6 +344,11 @@ class PupilTrackerWindow(QtWidgets.QMainWindow):
         self.tracker.config.return_debug_mask = checked
         self._mask_overlay_item.setVisible(checked)
         self._zoom_mask_item.setVisible(checked)
+
+    def _on_zoom_view_toggled(self, checked: bool) -> None:
+        self._zoom_view.setVisible(checked)
+        if checked:
+            self._zoom_range_locked = None
 
     def _sync_threshold_labels(self) -> None:
         metric = self.trigger_sm.config.metric
@@ -453,16 +464,16 @@ class PupilTrackerWindow(QtWidgets.QMainWindow):
 
         m = pkt.measurement
         roi = pkt.roi
-        if roi is not None:
-            c_roi = roi.clamp(iw, ih)
+        c_roi = roi.clamp(iw, ih) if roi is not None else None
+        show_zoom = self._zoom_view_cb.isChecked()
+
+        if show_zoom and c_roi is not None:
             crop = img[c_roi.y : c_roi.y + c_roi.h, c_roi.x : c_roi.x + c_roi.w]
             zh, zw = crop.shape[:2]
             if self._zoom_range_locked != (zw, zh):
                 self._zoom_view.setRange(xRange=(0, zw), yRange=(0, zh), padding=0.0)
                 self._zoom_range_locked = (zw, zh)
             self._zoom_img_item.setImage(crop, autoLevels=False, levels=(0, 255))
-        else:
-            c_roi = None
 
         if self._mask_overlay_cb.isChecked() and m.debug_mask is not None and c_roi is not None:
             mh, mw = m.debug_mask.shape[:2]
@@ -473,11 +484,13 @@ class PupilTrackerWindow(QtWidgets.QMainWindow):
                 QtCore.QRectF(c_roi.x, c_roi.y, c_roi.w, c_roi.h)
             )
             self._mask_overlay_item.setVisible(True)
-            self._zoom_mask_item.setImage(rgba, autoLevels=False)
-            self._zoom_mask_item.setVisible(True)
+            if show_zoom:
+                self._zoom_mask_item.setImage(rgba, autoLevels=False)
+                self._zoom_mask_item.setVisible(True)
         else:
             self._mask_overlay_item.setVisible(False)
-            self._zoom_mask_item.setVisible(False)
+            if show_zoom:
+                self._zoom_mask_item.setVisible(False)
 
         if (
             self.tracker.config.use_eyeball_mask
@@ -502,14 +515,13 @@ class PupilTrackerWindow(QtWidgets.QMainWindow):
             ey = m.center_y + a * np.cos(theta) * sin_a + b * np.sin(theta) * cos_a
             self._ellipse_curve.setData(ex, ey)
             self._center_scatter.setData([m.center_x], [m.center_y])
-            if c_roi is not None:
+            if show_zoom and c_roi is not None:
                 self._zoom_ellipse_curve.setData(ex - c_roi.x, ey - c_roi.y)
-            else:
-                self._zoom_ellipse_curve.setData([], [])
         else:
             self._ellipse_curve.setData([], [])
             self._center_scatter.setData([], [])
-            self._zoom_ellipse_curve.setData([], [])
+            if show_zoom:
+                self._zoom_ellipse_curve.setData([], [])
 
         with self._trace_lock:
             times = np.array(self._times, dtype=float)
