@@ -51,7 +51,9 @@ class PupilTrackerWindow(QtWidgets.QMainWindow):
         self._trigger_times: deque[float] = deque(maxlen=100)
         self._trigger_vals: deque[float] = deque(maxlen=100)
         self._total_triggers = 0
-        self._roi_initialized = False
+        self._cam_range_locked: Optional[tuple[int, int]] = None
+        self._mask_range_locked: Optional[tuple[int, int]] = None
+        self._trace_ymax: float = 600.0
 
         self.pipeline = RealTimePipeline(
             source=source,
@@ -83,6 +85,8 @@ class PupilTrackerWindow(QtWidgets.QMainWindow):
         self._cam_view = pg.PlotWidget(title="Live Stream (drag/resize yellow ROI around eye)")
         self._cam_view.setAspectLocked(True)
         self._cam_view.invertY(True)
+        self._cam_view.enableAutoRange(False, False)
+        self._cam_view.hideButtons()
         self._img_item = pg.ImageItem()
         self._cam_view.addItem(self._img_item)
 
@@ -114,6 +118,8 @@ class PupilTrackerWindow(QtWidgets.QMainWindow):
         self._mask_view = pg.PlotWidget(title="ROI Segmentation Mask")
         self._mask_view.setAspectLocked(True)
         self._mask_view.invertY(True)
+        self._mask_view.enableAutoRange(False, False)
+        self._mask_view.hideButtons()
         self._mask_item = pg.ImageItem()
         self._mask_view.addItem(self._mask_item)
         left_splitter.addWidget(self._mask_view)
@@ -125,7 +131,9 @@ class PupilTrackerWindow(QtWidgets.QMainWindow):
 
         self._trace_plot = pg.PlotWidget(title="Pupil Size & Closed-Loop Trigger")
         self._trace_plot.setLabel("bottom", "Time (s)")
-        self._trace_plot.setLabel("left", "Metric")
+        self._trace_plot.setLabel("left", "Pupil Area (px²)")
+        self._trace_plot.enableAutoRange(x=False, y=False)
+        self._trace_plot.setYRange(0.0, self._trace_ymax, padding=0.02)
         self._trace_plot.addLegend()
         self._raw_curve = self._trace_plot.plot(
             pen=pg.mkPen((120, 180, 255, 120), width=1), name="Raw area"
@@ -263,6 +271,14 @@ class PupilTrackerWindow(QtWidgets.QMainWindow):
         form.addLayout(btn_row, 5, 0, 1, 4)
 
         self._status_label = QtWidgets.QLabel("Waiting for frames...")
+        mono = self._status_label.font()
+        mono.setStyleHint(mono.StyleHint.Monospace)
+        mono.setFamily("Monospace")
+        self._status_label.setFont(mono)
+        self._status_label.setFixedHeight(22)
+        self._status_label.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Ignored, QtWidgets.QSizePolicy.Policy.Fixed
+        )
         right_panel.addWidget(self._status_label)
         self._sync_threshold_labels()
 
@@ -277,18 +293,22 @@ class PupilTrackerWindow(QtWidgets.QMainWindow):
             self._thresh_on_spin.setSingleStep(0.5)
             self._thresh_off_spin.setSingleStep(0.5)
             self._trace_plot.setLabel("left", "Pupil Area (px²)")
+            self._trace_ymax = max(600.0, self.trigger_sm.config.effective_threshold_on * 1.3)
         elif metric == "area_px":
             self._thresh_on_label.setText("Area ON (px²):")
             self._thresh_off_label.setText("Area OFF (px²):")
             self._thresh_on_spin.setSingleStep(10.0)
             self._thresh_off_spin.setSingleStep(10.0)
             self._trace_plot.setLabel("left", "Pupil Area (px²)")
+            self._trace_ymax = max(600.0, self.trigger_sm.config.effective_threshold_on * 1.3)
         else:
             self._thresh_on_label.setText("Baseline ON (%):")
             self._thresh_off_label.setText("Baseline OFF (%):")
             self._thresh_on_spin.setSingleStep(5.0)
             self._thresh_off_spin.setSingleStep(5.0)
             self._trace_plot.setLabel("left", "% Baseline")
+            self._trace_ymax = max(200.0, self.trigger_sm.config.effective_threshold_on * 1.3)
+        self._trace_plot.setYRange(0.0, self._trace_ymax, padding=0.02)
 
     def _on_roi_changed(self) -> None:
         pos = self._roi_widget.pos()
@@ -338,6 +358,10 @@ class PupilTrackerWindow(QtWidgets.QMainWindow):
             return
 
         img = pkt.frame.image
+        ih, iw = img.shape[:2]
+        if self._cam_range_locked != (iw, ih):
+            self._cam_view.setRange(xRange=(0, iw), yRange=(0, ih), padding=0.0)
+            self._cam_range_locked = (iw, ih)
         self._img_item.setImage(img, autoLevels=False, levels=(0, 255))
 
         # Sync ROI box visually if dynamic motion tracking moved it
@@ -350,6 +374,10 @@ class PupilTrackerWindow(QtWidgets.QMainWindow):
 
         m = pkt.measurement
         if m.debug_mask is not None:
+            mh, mw = m.debug_mask.shape[:2]
+            if self._mask_range_locked != (mw, mh):
+                self._mask_view.setRange(xRange=(0, mw), yRange=(0, mh), padding=0.0)
+                self._mask_range_locked = (mw, mh)
             self._mask_item.setImage(m.debug_mask, autoLevels=False, levels=(0, 255))
 
         if math.isfinite(m.eye_x) and math.isfinite(m.eye_y) and math.isfinite(m.eye_radius):
@@ -387,19 +415,37 @@ class PupilTrackerWindow(QtWidgets.QMainWindow):
             else:
                 self._raw_curve.setData([], [])
             self._smooth_curve.setData(times, smooth)
+
+            # Smooth fixed-width scrolling X window (no horizontal jumping)
+            t_end = float(times[-1])
+            t_win = max(10.0, t_end - float(times[0]))
+            self._trace_plot.setXRange(max(0.0, t_end - t_win), max(t_win, t_end), padding=0.0)
+
+            # Monotonic-expand Y ceiling so the vertical axis never bounces frame-to-frame
+            finite_vals = smooth[np.isfinite(smooth)]
+            if finite_vals.size > 0:
+                needed = max(
+                    float(np.max(finite_vals)),
+                    self.trigger_sm.config.effective_threshold_on,
+                ) * 1.15
+                if needed > self._trace_ymax:
+                    self._trace_ymax = math.ceil(needed / 100.0) * 100.0
+                    self._trace_plot.setYRange(0.0, self._trace_ymax, padding=0.02)
+
             if tt.size > 0:
                 min_t = times[0]
                 keep = tt >= min_t
                 self._trig_scatter.setData(tt[keep], tv[keep])
 
+        area_str = f"{m.area_px:6.1f}" if math.isfinite(m.area_px) else "   nan"
         status = (
-            f"Frame {m.frame_index} ({pkt.frame.source_name}) | "
-            f"Track: {m.processing_ms:.2f} ms | "
-            f"Area: {m.area_px:.1f} px² | "
-            f"Conf: {m.confidence:.2f} | "
-            f"Blink: {pkt.trigger.is_blink} | "
-            f"Triggers: {n_trig} | "
-            f"Dropped: {self.pipeline.dropped_frames}"
+            f"F:{m.frame_index:5d} | "
+            f"{m.processing_ms:4.2f}ms | "
+            f"A:{area_str} px² | "
+            f"C:{m.confidence:4.2f} | "
+            f"B:{int(pkt.trigger.is_blink)} | "
+            f"Trig:{n_trig:3d} | "
+            f"Drop:{self.pipeline.dropped_frames:3d}"
         )
         self._status_label.setText(status)
 

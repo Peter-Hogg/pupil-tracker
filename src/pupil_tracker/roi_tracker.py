@@ -14,9 +14,9 @@ class ROIFollowerConfig:
     """Parameters for damped deadband ROI motion correction."""
 
     enabled: bool = True
-    deadband_px: float = 4.0  # ignore jitter smaller than this distance from ROI center
-    alpha: float = 0.20  # exponential damping factor (0..1)
-    max_step_px: float = 12.0  # maximum ROI shift per frame
+    deadband_px: float = 6.0  # ignore jitter smaller than this distance from ROI center
+    alpha: float = 0.15  # exponential damping factor (0..1)
+    max_step_px: float = 10.0  # maximum ROI shift per frame
     min_confidence: float = 0.55  # freeze ROI during blinks or low-confidence fits
 
 
