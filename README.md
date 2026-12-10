@@ -17,24 +17,27 @@ The pipeline is decoupled so GUI rendering and disk I/O never stall the real-tim
   - `TriggerOutput` backends: `MockTrigger`, `SerialTTLTrigger` (Arduino/Teensy/Pico over USB serial), and `NIDAQTrigger` (NI-DAQmx on Windows).
 - **`gui/`**: `PyQt6` + `pyqtgraph` live viewer with interactive ROI box, fitted ellipse overlay, scrolling pupil-size trace, and live trigger controls.
 
-## Setup
+## Setup (with `uv`)
 
 ```bash
-python3 -m venv .venv
-source .venv/bin/activate        # Windows: .venv\Scripts\activate
-pip install -e ".[dev,serial]"
+uv sync --extra serial
 ```
 
-For FLIR / Point Grey cameras on Windows or Linux, install the Teledyne FLIR Spinnaker SDK and its matching Python wheel (`spinnaker_python` / `PySpin`).
+For FLIR / Point Grey cameras on Windows or Linux, install the Teledyne FLIR Spinnaker SDK and add its matching Python wheel (`spinnaker_python` / `PySpin`).
 
 ## Usage
 
 ### Live GUI demo on an image folder
 ```bash
-pupil-tracker gui --folder ../2P_Photon_Movie/fullframe --fps 30 --mode bright
+uv run pupil-tracker gui --folder ../2P_Photon_Movie/fullframe --fps 30 --mode bright --threshold-on 350 --threshold-off 280
 ```
 
 ### Headless benchmark / CSV export on an image folder
 ```bash
-pupil-tracker benchmark --folder ../2P_Photon_Movie/fullframe --mode bright --out trace.csv
+uv run pupil-tracker benchmark --folder ../2P_Photon_Movie/fullframe --mode bright --out trace.csv
+```
+
+### Run tests
+```bash
+uv run pytest
 ```
