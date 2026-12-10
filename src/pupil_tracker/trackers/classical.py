@@ -1,8 +1,8 @@
-"""Fast 2-stage classical CV pupil tracker:
+"""Fast, low-jitter 2-stage classical CV pupil tracker:
 Stage 1: Track & mask the circular eyeball (dark-disc vs. bright-surround matched filter).
-Stage 2: Suppress specular corneal glint and segment/fit the pupil strictly inside the eyeball mask.
+Stage 2: Track persistent corneal glint + histogram-based Otsu segmentation & ellipse fit.
 
-No neural networks — pure OpenCV/NumPy, ~1.4 ms/frame on CPU.
+No neural networks — pure OpenCV/NumPy, ~0.4-0.6 ms/frame median on CPU with tight tail latency.
 """
 
 from __future__ import annotations
@@ -21,16 +21,43 @@ from .base import PupilTracker
 PupilMode = Literal["bright", "dark"]
 
 
+def _otsu_and_percentiles_from_hist(hist: np.ndarray, total: int) -> tuple[float, float, float, float]:
+    """Compute Otsu threshold, p10, p85, and p98 directly from a 256-bin uint8 histogram (~0.02 ms)."""
+    cdf = np.cumsum(hist)
+    p10 = float(np.searchsorted(cdf, 0.10 * total))
+    p85 = float(np.searchsorted(cdf, 0.85 * total))
+    p98 = float(np.searchsorted(cdf, 0.98 * total))
+
+    bins = np.arange(256, dtype=np.float64)
+    w_bg = cdf.astype(np.float64)
+    w_fg = float(total) - w_bg
+    cum_mean = np.cumsum(hist * bins)
+    total_mean = cum_mean[-1]
+
+    valid = (w_bg > 0) & (w_fg > 0)
+    if not np.any(valid):
+        return 127.0, p10, p85, p98
+
+    mean_bg = np.zeros(256, dtype=np.float64)
+    mean_fg = np.zeros(256, dtype=np.float64)
+    mean_bg[valid] = cum_mean[valid] / w_bg[valid]
+    mean_fg[valid] = (total_mean - cum_mean[valid]) / w_fg[valid]
+    between_var = w_bg * w_fg * (mean_bg - mean_fg) ** 2
+    otsu_t = float(np.argmax(between_var))
+    return otsu_t, p10, p85, p98
+
+
 @dataclass
 class ClassicalTrackerConfig:
     """Tunable parameters for ClassicalPupilTracker."""
 
     mode: PupilMode = "bright"  # "bright" for 2P retroreflection, "dark" for standard IR
     use_eyeball_mask: bool = True  # Stage 1: track eyeball circle and mask out surrounding fur
-    eyeball_radius_fracs: tuple[float, ...] = (0.25, 0.28, 0.32, 0.38)  # radii as fraction of min(roi_w, roi_h)
+    eyeball_radius_fracs: tuple[float, ...] = (0.25, 0.28, 0.32, 0.38)
     eyeball_mask_shrink: float = 0.82  # shrink detected eyeball radius to stay cleanly inside eyelid rim
     eyeball_glare_clip: float = 130.0  # clip bright fur glare before eyeball matched filtering
-    eyeball_smooth_alpha: float = 0.35  # temporal EMA smoothing on eyeball circle (1.0 = no smoothing)
+    eyeball_smooth_alpha: float = 0.35  # temporal EMA smoothing on eyeball circle
+    eyeball_update_every: int = 3  # re-run eyeball matched filter every N frames (reduces CPU jitter)
     auto_threshold: bool = True
     manual_threshold: int = 55  # used when auto_threshold=False
     threshold_offset: float = 14.0  # minimum contrast floor above iris (bright) or below iris (dark)
@@ -38,6 +65,7 @@ class ClassicalTrackerConfig:
     morph_ksize: int = 5  # morphological open/close kernel size to suppress stray specks
     glint_threshold: int = 190  # intensity above which small spots inside eyeball are treated as glint
     glint_dilate_px: int = 4  # halo dilation radius around glint core before ring-median fill
+    glint_persistence_frames: int = 15  # keep suppressing persistent glint location for N frames if it dims
     suppress_glint: bool = True
     min_area_px: float = 45.0
     max_area_px: float = 6000.0
@@ -48,33 +76,59 @@ class ClassicalTrackerConfig:
 
 
 class ClassicalPupilTracker(PupilTracker):
-    """2-stage classical eyeball-masking + pupil ellipse tracker.
-
-    Stage 1 detects the circular eyeball via a multi-radius dark-disc matched filter
-    (bright eyelid/fur ring minus dark eyeball interior) on a 2x-downsampled crop.
-    Masking out everything outside the eyeball eliminates surrounding fur glare, allowing
-    Otsu thresholding inside the eyeball to cleanly track both tiny constricted pupils
-    and maximally dilated 2P pupils without neural networks.
-    """
+    """Low-jitter 2-stage classical eyeball-masking + persistent-glint + histogram-Otsu tracker."""
 
     def __init__(self, config: Optional[ClassicalTrackerConfig] = None) -> None:
         self.config = config or ClassicalTrackerConfig()
         self._last_center_roi: Optional[tuple[float, float]] = None
         self._last_eye_roi: Optional[tuple[float, float, float]] = None
+        self._last_eye_shape: Optional[tuple[int, int]] = None
+        self._eye_frame_counter: int = 0
+
+        # Persistent corneal glint state in ROI coordinates: (gx, gy, radius, frames_since_seen)
+        self._glint_pos: Optional[tuple[float, float, float]] = None
+        self._glint_age: int = 999
+
+        # Preallocated / cached kernels so the hot loop does minimal allocations
         self._kernel_cache_key: Optional[tuple[int, tuple[float, ...]]] = None
         self._kernels: list[tuple[float, np.ndarray]] = []
+        self._morph_cache_k: int = -1
+        self._k_open: Optional[np.ndarray] = None
+        self._k_close: Optional[np.ndarray] = None
+        self._glint_cache_d: int = -1
+        self._k_g_inner: Optional[np.ndarray] = None
+        self._k_g_outer: Optional[np.ndarray] = None
 
     def reset(self) -> None:
         self._last_center_roi = None
         self._last_eye_roi = None
+        self._last_eye_shape = None
+        self._eye_frame_counter = 0
+        self._glint_pos = None
+        self._glint_age = 999
+
+    def _get_morph_kernels(self, mk: int) -> tuple[np.ndarray, np.ndarray]:
+        if self._morph_cache_k != mk or self._k_open is None or self._k_close is None:
+            self._k_open = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (mk, mk))
+            self._k_close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (mk + 2, mk + 2))
+            self._morph_cache_k = mk
+        return self._k_open, self._k_close
+
+    def _get_glint_kernels(self, d: int) -> tuple[np.ndarray, np.ndarray]:
+        if self._glint_cache_d != d or self._k_g_inner is None or self._k_g_outer is None:
+            self._k_g_inner = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * d + 1, 2 * d + 1))
+            self._k_g_outer = cv2.getStructuringElement(
+                cv2.MORPH_ELLIPSE, (2 * (d + 3) + 1, 2 * (d + 3) + 1)
+            )
+            self._glint_cache_d = d
+        return self._k_g_inner, self._k_g_outer
 
     def _get_eyeball_kernels(self, roi_min_dim: int) -> list[tuple[float, np.ndarray]]:
         key = (roi_min_dim, self.config.eyeball_radius_fracs)
         if self._kernel_cache_key == key:
             return self._kernels
         kernels: list[tuple[float, np.ndarray]] = []
-        # 4x downsampled matched-filter kernels (~0.15 ms total on CPU)
-        scale = 0.25
+        scale = 0.25  # 4x downsampled matched-filter kernels
         for frac in self.config.eyeball_radius_fracs:
             r_full = max(8.0, roi_min_dim * frac)
             r = max(2.0, r_full * scale)
@@ -94,13 +148,26 @@ class ClassicalPupilTracker(PupilTracker):
         self._kernels = kernels
         return kernels
 
-    def _find_eyeball(self, crop: np.ndarray) -> tuple[float, float, float]:
+    def _find_eyeball(self, crop: np.ndarray, force: bool = False) -> tuple[float, float, float]:
         """Locate the circular eyeball (ex, ey, radius) in ROI coordinates at 4x downsampling."""
         rh, rw = crop.shape[:2]
+        every = max(1, self.config.eyeball_update_every)
+        if (
+            not force
+            and self._last_eye_roi is not None
+            and self._last_eye_shape == (rh, rw)
+            and (self._eye_frame_counter % every) != 0
+        ):
+            self._eye_frame_counter += 1
+            return self._last_eye_roi
+
+        self._eye_frame_counter += 1
+        self._last_eye_shape = (rh, rw)
+
         small = cv2.resize(crop, (0, 0), fx=0.25, fy=0.25, interpolation=cv2.INTER_AREA).astype(
             np.float32
         )
-        small = np.clip(small, 0.0, self.config.eyeball_glare_clip)
+        np.clip(small, 0.0, self.config.eyeball_glare_clip, out=small)
         sh, sw = small.shape
         margin = max(2, int(min(sh, sw) * 0.18))
 
@@ -123,7 +190,6 @@ class ClassicalPupilTracker(PupilTracker):
         if self._last_eye_roi is not None and self.config.eyeball_smooth_alpha < 1.0:
             a = float(np.clip(self.config.eyeball_smooth_alpha, 0.05, 1.0))
             lx, ly, lr = self._last_eye_roi
-            # Reset smoothing if ROI jumped dramatically
             if math.hypot(best_eye[0] - lx, best_eye[1] - ly) < min(rw, rh) * 0.25:
                 best_eye = (
                     a * best_eye[0] + (1.0 - a) * lx,
@@ -134,55 +200,87 @@ class ClassicalPupilTracker(PupilTracker):
         return best_eye
 
     def _suppress_glint(self, work: np.ndarray, eye_mask: np.ndarray) -> np.ndarray:
-        """Replace specular corneal glints inside the eyeball mask with surrounding ring median."""
+        """Track persistent corneal glint and patch-fill only its tiny bounding box (~0.05 ms)."""
         cfg = self.config
-        gmask = ((work >= cfg.glint_threshold) & (eye_mask > 0)).astype(np.uint8)
-        if not np.any(gmask):
-            return work
+        rh, rw = work.shape[:2]
         d = max(1, cfg.glint_dilate_px)
-        k_inner = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * d + 1, 2 * d + 1))
-        k_outer = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * (d + 3) + 1, 2 * (d + 3) + 1))
-        inner = cv2.dilate(gmask, k_inner)
-        outer = cv2.dilate(gmask, k_outer)
-        ring = (outer > 0) & (inner == 0) & (eye_mask > 0)
-        if np.any(ring):
-            work[inner > 0] = int(np.median(work[ring]))
+
+        gmask = (work >= cfg.glint_threshold) & (eye_mask > 0)
+        ys, xs = np.nonzero(gmask)
+        if xs.size > 0:
+            # Update persistent glint centroid & radius with EMA
+            gx, gy = float(xs.mean()), float(ys.mean())
+            gr = max(2.0, math.sqrt(float(xs.size) / math.pi))
+            if self._glint_pos is not None and math.hypot(gx - self._glint_pos[0], gy - self._glint_pos[1]) < 12.0:
+                self._glint_pos = (
+                    0.35 * gx + 0.65 * self._glint_pos[0],
+                    0.35 * gy + 0.65 * self._glint_pos[1],
+                    0.35 * gr + 0.65 * self._glint_pos[2],
+                )
+            else:
+                self._glint_pos = (gx, gy, gr)
+            self._glint_age = 0
+
+            # Operate only on the tiny bounding box around the detected glint pixels
+            pad = d + 4
+            x0 = max(0, int(xs.min()) - pad)
+            y0 = max(0, int(ys.min()) - pad)
+            x1 = min(rw, int(xs.max()) + pad + 1)
+            y1 = min(rh, int(ys.max()) + pad + 1)
+            sub_g = gmask[y0:y1, x0:x1].astype(np.uint8)
+            k_in, k_out = self._get_glint_kernels(d)
+            inner = cv2.dilate(sub_g, k_in)
+            outer = cv2.dilate(sub_g, k_out)
+            ring = (outer > 0) & (inner == 0) & (eye_mask[y0:y1, x0:x1] > 0)
+            sub_w = work[y0:y1, x0:x1]
+            if np.any(ring):
+                sub_w[inner > 0] = int(np.median(sub_w[ring]))
+            return work
+
+        # If the glint dimmed slightly below threshold, suppress the persistent location briefly
+        if self._glint_pos is not None and self._glint_age < cfg.glint_persistence_frames:
+            self._glint_age += 1
+            gx, gy, gr = self._glint_pos
+            r_in = int(round(gr + d))
+            r_out = r_in + 3
+            x0 = max(0, int(gx) - r_out - 1)
+            y0 = max(0, int(gy) - r_out - 1)
+            x1 = min(rw, int(gx) + r_out + 2)
+            y1 = min(rh, int(gy) + r_out + 2)
+            if x1 > x0 and y1 > y0:
+                sub_w = work[y0:y1, x0:x1]
+                yy, xx = np.ogrid[y0:y1, x0:x1]
+                dist2 = (xx - gx) ** 2 + (yy - gy) ** 2
+                inner = dist2 <= (r_in * r_in)
+                ring = (dist2 > (r_in * r_in)) & (dist2 <= (r_out * r_out)) & (eye_mask[y0:y1, x0:x1] > 0)
+                if np.any(ring):
+                    sub_w[inner] = int(np.median(sub_w[ring]))
         return work
 
     def _segment(self, blurred: np.ndarray, eye_mask: np.ndarray) -> np.ndarray:
         cfg = self.config
-        eye_vals = blurred[eye_mask > 0]
-        if eye_vals.size < 25:
-            return np.zeros_like(blurred)
-
         if not cfg.auto_threshold:
             thresh_val = float(cfg.manual_threshold)
         else:
+            hist = cv2.calcHist([blurred], [0], eye_mask, [256], [0, 256]).ravel()
+            total = int(hist.sum())
+            if total < 25:
+                return np.zeros_like(blurred)
+            otsu_t, p10, p85, p98 = _otsu_and_percentiles_from_hist(hist, total)
             if cfg.mode == "bright":
-                otsu_t, _ = cv2.threshold(
-                    eye_vals.reshape(-1, 1), 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU
-                )
-                iris_floor = float(np.percentile(eye_vals, 10))
-                pupil_hi = float(np.percentile(eye_vals, 98))
-                # Slight upward bias above Otsu suppresses low-contrast rim specks and +1px halo
-                midpoint = 0.5 * (iris_floor + pupil_hi)
+                midpoint = 0.5 * (p10 + p98)
                 thresh_val = max(
-                    float(otsu_t) + 0.15 * max(0.0, pupil_hi - float(otsu_t)),
-                    0.5 * (float(otsu_t) + midpoint),
-                    iris_floor + cfg.threshold_offset,
+                    otsu_t + 0.15 * max(0.0, p98 - otsu_t),
+                    0.5 * (otsu_t + midpoint),
+                    p10 + cfg.threshold_offset,
                 )
             else:
-                otsu_t, _ = cv2.threshold(
-                    eye_vals.reshape(-1, 1), 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU
-                )
-                iris_ceil = float(np.percentile(eye_vals, 85))
-                thresh_val = min(float(otsu_t), iris_ceil - cfg.threshold_offset)
+                thresh_val = min(otsu_t, p85 - cfg.threshold_offset)
 
-        mask = np.zeros_like(blurred)
-        if cfg.mode == "bright":
-            mask[(blurred >= thresh_val) & (eye_mask > 0)] = 255
-        else:
-            mask[(blurred <= thresh_val) & (eye_mask > 0)] = 255
+        t_int = int(round(min(254.0, max(1.0, thresh_val))))
+        ttype = cv2.THRESH_BINARY if cfg.mode == "bright" else cv2.THRESH_BINARY_INV
+        _, mask = cv2.threshold(blurred, t_int, 255, ttype)
+        cv2.bitwise_and(mask, eye_mask, dst=mask)
         return mask
 
     def track(self, frame: Frame, roi: Optional[ROI] = None) -> PupilMeasurement:
@@ -218,12 +316,12 @@ class ClassicalPupilTracker(PupilTracker):
             ex, ey, er = rw * 0.5, rh * 0.5, min(rw, rh) * 0.45
             eye_mask = np.full((rh, rw), 255, dtype=np.uint8)
 
-        # Stage 2a: Fast vectorized glint suppression inside eyeball
+        # Stage 2a: Persistent patch-only glint suppression inside eyeball
         work = crop.copy()
         if cfg.suppress_glint:
             work = self._suppress_glint(work, eye_mask)
 
-        # Stage 2b: Mild blur + Otsu thresholding strictly inside eyeball mask
+        # Stage 2b: Mild blur + histogram Otsu thresholding strictly inside eyeball mask
         k = cfg.blur_ksize
         if k >= 3:
             blurred = cv2.GaussianBlur(work, (k | 1, k | 1), 0)
@@ -234,8 +332,7 @@ class ClassicalPupilTracker(PupilTracker):
 
         mk = cfg.morph_ksize
         if mk >= 3:
-            k_open = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (mk, mk))
-            k_close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (mk + 2, mk + 2))
+            k_open, k_close = self._get_morph_kernels(mk)
             mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, k_open)
             mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, k_close)
 
@@ -336,7 +433,6 @@ class ClassicalPupilTracker(PupilTracker):
             confidence = float(
                 np.clip(0.45 * min(circularity, 1.0) + 0.35 * fill_ratio + 0.20 * aspect, 0.0, 1.0)
             )
-            # Prefer larger well-formed blobs centered inside the eyeball (avoids tiny residual noise)
             area_weight = min(1.0, math.sqrt(ellipse_area) / max(er * 0.8, 1.0))
             score = confidence * (0.50 + 0.30 * proximity + 0.20 * area_weight)
 

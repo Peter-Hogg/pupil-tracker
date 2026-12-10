@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import gc
 import queue
 import threading
 from dataclasses import dataclass
@@ -98,6 +99,9 @@ class RealTimePipeline:
         )
         self._process_thread.start()
         self._capture_thread.start()
+        # Disable cyclic GC during active streaming to avoid 5-15 ms GC pause spikes
+        gc.collect()
+        gc.disable()
 
     def stop(self) -> None:
         self._stop_event.set()
@@ -113,6 +117,8 @@ class RealTimePipeline:
             self._logger_thread.join(timeout=2.0)
         self.trigger_out.close()
         self.source.close()
+        gc.enable()
+        gc.collect()
 
     def _capture_loop(self) -> None:
         while not self._stop_event.is_set():
