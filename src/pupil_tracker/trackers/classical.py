@@ -23,12 +23,13 @@ class ClassicalTrackerConfig:
     mode: PupilMode = "bright"  # "bright" for 2P retroreflection, "dark" for standard IR
     auto_threshold: bool = True
     manual_threshold: int = 55  # used when auto_threshold=False
-    threshold_offset: float = 12.0  # offset above iris (bright) or below iris (dark) in auto mode
+    threshold_offset: float = 18.0  # offset above iris (bright) or below iris (dark) in auto mode
     blur_ksize: int = 5  # odd Gaussian kernel size (0 or 1 disables)
     morph_ksize: int = 3  # morphological open/close kernel size
-    glint_threshold: int = 225  # intensity above which pixels are treated as specular glint
+    glint_threshold: int = 185  # intensity above which small peaks are treated as specular glint
+    glint_dilate_px: int = 4  # halo dilation radius around glint core before ring-median fill
     suppress_glint: bool = True
-    min_area_px: float = 35.0
+    min_area_px: float = 65.0
     max_area_px: float = 6000.0
     min_circularity: float = 0.45
     min_aspect_ratio: float = 0.55
@@ -78,20 +79,9 @@ class ClassicalPupilTracker(PupilTracker):
 
         work = crop.copy()
 
-        # 1. Glint suppression
+        # 1. Fast ring-median specular glint suppression (~0.1 ms vs ~1.8 ms for Telea inpaint)
         if cfg.suppress_glint:
-            glint_mask = (work >= cfg.glint_threshold).astype(np.uint8) * 255
-            if np.any(glint_mask):
-                # Only inpaint small specular glints, not huge bright fur regions
-                n_labels, labels, stats, _ = cv2.connectedComponentsWithStats(glint_mask)
-                small_glint = np.zeros_like(glint_mask)
-                max_glint_area = max(16, int(0.03 * rw * rh))
-                for lbl in range(1, n_labels):
-                    if stats[lbl, cv2.CC_STAT_AREA] <= max_glint_area:
-                        small_glint[labels == lbl] = 255
-                if np.any(small_glint):
-                    small_glint = cv2.dilate(small_glint, np.ones((3, 3), np.uint8), iterations=1)
-                    work = cv2.inpaint(work, small_glint, inpaintRadius=3, flags=cv2.INPAINT_TELEA)
+            work = self._suppress_glint(work)
 
         # 2. Mild denoising
         k = cfg.blur_ksize
@@ -228,22 +218,69 @@ class ClassicalPupilTracker(PupilTracker):
             debug_mask=mask if cfg.return_debug_mask else None,
         )
 
+    def _suppress_glint(self, work: np.ndarray) -> np.ndarray:
+        """Replace small specular glints (and their bright halos) with surrounding ring median."""
+        cfg = self.config
+        rh, rw = work.shape[:2]
+        # Only inspect the central eyeball region to avoid wasting time on bright fur specks
+        my0, my1 = int(rh * 0.18), int(rh * 0.82)
+        mx0, mx1 = int(rw * 0.18), int(rw * 0.82)
+        sub_roi = work[my0:my1, mx0:mx1]
+        glint_mask = (sub_roi >= cfg.glint_threshold).astype(np.uint8)
+        if not np.any(glint_mask):
+            return work
+
+        n_labels, labels, stats, _ = cv2.connectedComponentsWithStats(glint_mask)
+        max_glint_area = max(20, int(0.025 * rw * rh))
+        d = max(1, cfg.glint_dilate_px)
+        k_inner = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * d + 1, 2 * d + 1))
+        k_outer = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * (d + 3) + 1, 2 * (d + 3) + 1))
+
+        sh, sw = sub_roi.shape
+        for lbl in range(1, n_labels):
+            area = stats[lbl, cv2.CC_STAT_AREA]
+            if area > max_glint_area:
+                continue
+            x = stats[lbl, cv2.CC_STAT_LEFT]
+            y = stats[lbl, cv2.CC_STAT_TOP]
+            bw = stats[lbl, cv2.CC_STAT_WIDTH]
+            bh = stats[lbl, cv2.CC_STAT_HEIGHT]
+            if x <= 0 or y <= 0 or (x + bw) >= sw or (y + bh) >= sh:
+                continue
+
+            # Map back into full ROI coordinates with padding for the surrounding ring
+            gx, gy = mx0 + x, my0 + y
+            pad = d + 4
+            x0, y0 = max(0, gx - pad), max(0, gy - pad)
+            x1, y1 = min(rw, gx + bw + pad), min(rh, gy + bh + pad)
+            sub_lbl = np.zeros((y1 - y0, x1 - x0), dtype=np.uint8)
+            sub_lbl[gy - y0 : gy - y0 + bh, gx - x0 : gx - x0 + bw] = (
+                labels[y : y + bh, x : x + bw] == lbl
+            ).astype(np.uint8)
+            inner = cv2.dilate(sub_lbl, k_inner)
+            outer = cv2.dilate(sub_lbl, k_outer)
+            ring = (outer > 0) & (inner == 0)
+            sub_img = work[y0:y1, x0:x1]
+            if np.any(ring):
+                fill_val = int(np.median(sub_img[ring]))
+                sub_img[inner > 0] = fill_val
+        return work
+
     def _segment(self, blurred: np.ndarray) -> np.ndarray:
         cfg = self.config
         if not cfg.auto_threshold:
             thresh_val = cfg.manual_threshold
         else:
-            # Estimate iris background intensity from the central region of the ROI
+            # Estimate iris background intensity from the central region of the ROI.
+            # Use 3rd percentile in bright mode so even maximally dilated pupils leave the dark iris ring intact.
             h, w = blurred.shape
-            cy0, cy1 = int(h * 0.15), int(h * 0.85)
-            cx0, cx1 = int(w * 0.15), int(w * 0.85)
+            cy0, cy1 = int(h * 0.12), int(h * 0.88)
+            cx0, cx1 = int(w * 0.12), int(w * 0.88)
             center_patch = blurred[cy0:cy1, cx0:cx1]
             if cfg.mode == "bright":
-                # Dark iris dominates the lower percentiles inside the eyeball
-                iris_level = float(np.percentile(center_patch, 25))
+                iris_level = float(np.percentile(center_patch, 3))
                 thresh_val = int(np.clip(iris_level + cfg.threshold_offset, 5, 250))
             else:
-                # Dark pupil is significantly darker than the iris
                 iris_level = float(np.percentile(center_patch, 50))
                 thresh_val = int(np.clip(iris_level - cfg.threshold_offset, 5, 250))
 

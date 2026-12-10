@@ -10,6 +10,7 @@ dist/
 .mypy_cache/
 .ruff_cache/
 logs/
+qc_report/
 *.csv
 *.avi
 *.mp4

@@ -137,23 +137,52 @@ def main() -> int:
     parser = argparse.ArgumentParser(prog="pupil-tracker")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    for cmd_name in ("gui", "benchmark"):
+    for cmd_name in ("gui", "benchmark", "qc"):
         p = sub.add_parser(cmd_name)
         p.add_argument("--source", choices=["folder", "opencv", "spinnaker"], default="folder")
         p.add_argument("--folder", type=str, default=None, help="Path to image folder")
         p.add_argument("--camera-index", type=int, default=0)
         p.add_argument("--fps", type=float, default=30.0)
         p.add_argument("--mode", choices=["bright", "dark"], default="bright")
-        p.add_argument("--offset", type=float, default=12.0, help="Auto threshold offset")
-        p.add_argument("--roi", type=str, default="95,75,105,105", help="ROI as x,y,w,h")
+        p.add_argument("--offset", type=float, default=18.0, help="Auto threshold offset")
+        p.add_argument("--roi", type=str, default="85,60,128,128", help="ROI as x,y,w,h")
         p.add_argument("--threshold-on", type=float, default=550.0)
         p.add_argument("--threshold-off", type=float, default=480.0)
         p.add_argument("--serial-port", type=str, default=None, help="e.g. COM3 or /dev/ttyACM0")
-        p.add_argument("--out", type=str, default=None, help="Optional CSV output path")
+        p.add_argument("--out", type=str, default=None, help="Optional CSV or QC output directory")
+        p.add_argument("--no-glint", action="store_true", help="Disable specular glint inpainting")
+        if cmd_name == "qc":
+            p.add_argument("--gt-masks", type=str, default=None, help="Directory of GT PNG masks")
+            p.add_argument("--gt-csv", type=str, default=None, help="Path to annotations.csv")
 
     args = parser.parse_args()
     if args.command == "benchmark":
         return _run_benchmark(args)
+    if args.command == "qc":
+        from pupil_tracker.qc import run_qc
+
+        if not args.folder:
+            raise ValueError("--folder is required for qc")
+        roi = _parse_roi(args.roi) or ROI(85, 60, 128, 128)
+        cfg = ClassicalTrackerConfig(
+            mode=args.mode,
+            threshold_offset=args.offset,
+            suppress_glint=not args.no_glint,
+        )
+        out_dir = Path(args.out) if args.out else Path("qc_report")
+        summary = run_qc(
+            folder=Path(args.folder),
+            roi=roi,
+            tracker_cfg=cfg,
+            out_dir=out_dir,
+            gt_masks_dir=Path(args.gt_masks) if args.gt_masks else None,
+            gt_csv_path=Path(args.gt_csv) if args.gt_csv else None,
+        )
+        print("=== QC Summary ===")
+        for k, v in summary.items():
+            print(f"  {k:26s}: {v:.3f}")
+        print(f"Saved QC artifacts to: {out_dir.resolve()}")
+        return 0
 
     from pupil_tracker.gui import launch_gui
 
