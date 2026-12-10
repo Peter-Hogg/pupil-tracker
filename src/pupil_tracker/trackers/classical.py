@@ -104,6 +104,67 @@ class ClassicalPupilTracker(PupilTracker):
 
         # 5. Candidate contour scoring (RETR_TREE so we can keep foreground islands inside
         # a dark iris hole while skipping the dark iris hole contours themselves)
+        best = self._find_best_candidate(mask, rw, rh)
+
+        # 6. Dilated-pupil fallback: when a maximally dilated bright pupil bridges to bright fur
+        # at the ROI border, step the threshold up or erode narrow bridges to separate it.
+        if best is None and cfg.mode == "bright" and cfg.auto_threshold:
+            base_t = self._compute_threshold(blurred)
+            for delta in (12, 24):
+                _, m_try = cv2.threshold(blurred, min(250, base_t + delta), 255, cv2.THRESH_BINARY)
+                if mk >= 3:
+                    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (mk, mk))
+                    m_try = cv2.morphologyEx(m_try, cv2.MORPH_OPEN, kernel)
+                    m_try = cv2.morphologyEx(m_try, cv2.MORPH_CLOSE, kernel)
+                best = self._find_best_candidate(m_try, rw, rh)
+                if best is not None:
+                    mask = m_try
+                    break
+
+            if best is None:
+                # Snap thin fur-to-pupil bridges with a 7x7 opening + upper intensity cap
+                k_open = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+                m_band = ((blurred >= min(250, base_t + 10)) & (blurred <= 155)).astype(np.uint8) * 255
+                m_band = cv2.morphologyEx(m_band, cv2.MORPH_OPEN, k_open)
+                best = self._find_best_candidate(m_band, rw, rh)
+                if best is not None:
+                    mask = m_band
+
+        proc_ms = (time.perf_counter() - t0) * 1000.0
+
+        if best is None:
+            return PupilMeasurement(
+                frame_index=frame.index,
+                timestamp_s=frame.timestamp_s,
+                valid=False,
+                processing_ms=proc_ms,
+                reason="no_valid_candidate",
+                debug_mask=mask if cfg.return_debug_mask else None,
+            )
+
+        ecx, ecy, major, minor, angle, best_area, best_conf = best
+        self._last_center_roi = (ecx, ecy)
+
+        return PupilMeasurement(
+            frame_index=frame.index,
+            timestamp_s=frame.timestamp_s,
+            valid=True,
+            center_x=float(c_roi.x + ecx),
+            center_y=float(c_roi.y + ecy),
+            major_axis=float(major),
+            minor_axis=float(minor),
+            angle_deg=float(angle),
+            area_px=float(best_area),
+            confidence=best_conf,
+            processing_ms=proc_ms,
+            reason="ok",
+            debug_mask=mask if cfg.return_debug_mask else None,
+        )
+
+    def _find_best_candidate(
+        self, mask: np.ndarray, rw: int, rh: int
+    ) -> Optional[tuple[float, float, float, float, float, float, float]]:
+        cfg = self.config
         contours, hierarchy = cv2.findContours(mask, cv2.RETR_TREE, cv2.CHAIN_APPROX_NONE)
         ref_cx, ref_cy = (
             self._last_center_roi if self._last_center_roi is not None else (rw * 0.5, rh * 0.5)
@@ -111,9 +172,7 @@ class ClassicalPupilTracker(PupilTracker):
         max_dist = math.hypot(rw, rh)
 
         best_score = -1.0
-        best_ellipse = None
-        best_area = 0.0
-        best_conf = 0.0
+        best_result = None
 
         hier = hierarchy[0] if hierarchy is not None else None
         for idx, cnt in enumerate(contours):
@@ -170,9 +229,7 @@ class ClassicalPupilTracker(PupilTracker):
             if ellipse_area < cfg.min_area_px or ellipse_area > cfg.max_area_px:
                 continue
 
-            # Fill consistency: how well contour area matches fitted ellipse area
             fill_ratio = min(area, ellipse_area) / max(area, ellipse_area)
-            # Proximity to ROI center / previous center
             dist_norm = math.hypot(ecx - ref_cx, ecy - ref_cy) / max(max_dist, 1.0)
             proximity = max(0.0, 1.0 - 2.0 * dist_norm)
 
@@ -183,40 +240,9 @@ class ClassicalPupilTracker(PupilTracker):
 
             if score > best_score:
                 best_score = score
-                best_ellipse = (ecx, ecy, major, minor, angle)
-                best_area = ellipse_area
-                best_conf = confidence
+                best_result = (ecx, ecy, major, minor, angle, ellipse_area, confidence)
 
-        proc_ms = (time.perf_counter() - t0) * 1000.0
-
-        if best_ellipse is None:
-            return PupilMeasurement(
-                frame_index=frame.index,
-                timestamp_s=frame.timestamp_s,
-                valid=False,
-                processing_ms=proc_ms,
-                reason="no_valid_candidate",
-                debug_mask=mask if cfg.return_debug_mask else None,
-            )
-
-        ecx, ecy, major, minor, angle = best_ellipse
-        self._last_center_roi = (ecx, ecy)
-
-        return PupilMeasurement(
-            frame_index=frame.index,
-            timestamp_s=frame.timestamp_s,
-            valid=True,
-            center_x=float(c_roi.x + ecx),
-            center_y=float(c_roi.y + ecy),
-            major_axis=float(major),
-            minor_axis=float(minor),
-            angle_deg=float(angle),
-            area_px=float(best_area),
-            confidence=best_conf,
-            processing_ms=proc_ms,
-            reason="ok",
-            debug_mask=mask if cfg.return_debug_mask else None,
-        )
+        return best_result
 
     def _suppress_glint(self, work: np.ndarray) -> np.ndarray:
         """Replace small specular glints (and their bright halos) with surrounding ring median."""
@@ -266,24 +292,22 @@ class ClassicalPupilTracker(PupilTracker):
                 sub_img[inner > 0] = fill_val
         return work
 
-    def _segment(self, blurred: np.ndarray) -> np.ndarray:
+    def _compute_threshold(self, blurred: np.ndarray) -> int:
         cfg = self.config
         if not cfg.auto_threshold:
-            thresh_val = cfg.manual_threshold
-        else:
-            # Estimate iris background intensity from the central region of the ROI.
-            # Use 3rd percentile in bright mode so even maximally dilated pupils leave the dark iris ring intact.
-            h, w = blurred.shape
-            cy0, cy1 = int(h * 0.12), int(h * 0.88)
-            cx0, cx1 = int(w * 0.12), int(w * 0.88)
-            center_patch = blurred[cy0:cy1, cx0:cx1]
-            if cfg.mode == "bright":
-                iris_level = float(np.percentile(center_patch, 3))
-                thresh_val = int(np.clip(iris_level + cfg.threshold_offset, 5, 250))
-            else:
-                iris_level = float(np.percentile(center_patch, 50))
-                thresh_val = int(np.clip(iris_level - cfg.threshold_offset, 5, 250))
+            return cfg.manual_threshold
+        h, w = blurred.shape
+        cy0, cy1 = int(h * 0.12), int(h * 0.88)
+        cx0, cx1 = int(w * 0.12), int(w * 0.88)
+        center_patch = blurred[cy0:cy1, cx0:cx1]
+        if cfg.mode == "bright":
+            iris_level = float(np.percentile(center_patch, 3))
+            return int(np.clip(iris_level + cfg.threshold_offset, 5, 250))
+        iris_level = float(np.percentile(center_patch, 50))
+        return int(np.clip(iris_level - cfg.threshold_offset, 5, 250))
 
-        thresh_type = cv2.THRESH_BINARY if cfg.mode == "bright" else cv2.THRESH_BINARY_INV
+    def _segment(self, blurred: np.ndarray) -> np.ndarray:
+        thresh_val = self._compute_threshold(blurred)
+        thresh_type = cv2.THRESH_BINARY if self.config.mode == "bright" else cv2.THRESH_BINARY_INV
         _, mask = cv2.threshold(blurred, thresh_val, 255, thresh_type)
         return mask
