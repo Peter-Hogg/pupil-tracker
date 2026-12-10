@@ -28,15 +28,16 @@ class ClassicalTrackerConfig:
     mode: PupilMode = "bright"  # "bright" for 2P retroreflection, "dark" for standard IR
     use_eyeball_mask: bool = True  # Stage 1: track eyeball circle and mask out surrounding fur
     eyeball_radius_fracs: tuple[float, ...] = (0.25, 0.28, 0.32, 0.38)  # radii as fraction of min(roi_w, roi_h)
-    eyeball_mask_shrink: float = 0.85  # shrink detected eyeball radius to stay inside eyelid rim
+    eyeball_mask_shrink: float = 0.82  # shrink detected eyeball radius to stay cleanly inside eyelid rim
     eyeball_glare_clip: float = 130.0  # clip bright fur glare before eyeball matched filtering
+    eyeball_smooth_alpha: float = 0.35  # temporal EMA smoothing on eyeball circle (1.0 = no smoothing)
     auto_threshold: bool = True
     manual_threshold: int = 55  # used when auto_threshold=False
-    threshold_offset: float = 12.0  # minimum contrast floor above iris (bright) or below iris (dark)
+    threshold_offset: float = 14.0  # minimum contrast floor above iris (bright) or below iris (dark)
     blur_ksize: int = 5  # odd Gaussian kernel size (0 or 1 disables)
-    morph_ksize: int = 3  # morphological open/close kernel size
-    glint_threshold: int = 195  # intensity above which small spots inside eyeball are treated as glint
-    glint_dilate_px: int = 3  # halo dilation radius around glint core before ring-median fill
+    morph_ksize: int = 5  # morphological open/close kernel size to suppress stray specks
+    glint_threshold: int = 190  # intensity above which small spots inside eyeball are treated as glint
+    glint_dilate_px: int = 4  # halo dilation radius around glint core before ring-median fill
     suppress_glint: bool = True
     min_area_px: float = 45.0
     max_area_px: float = 6000.0
@@ -59,26 +60,30 @@ class ClassicalPupilTracker(PupilTracker):
     def __init__(self, config: Optional[ClassicalTrackerConfig] = None) -> None:
         self.config = config or ClassicalTrackerConfig()
         self._last_center_roi: Optional[tuple[float, float]] = None
+        self._last_eye_roi: Optional[tuple[float, float, float]] = None
         self._kernel_cache_key: Optional[tuple[int, tuple[float, ...]]] = None
         self._kernels: list[tuple[float, np.ndarray]] = []
 
     def reset(self) -> None:
         self._last_center_roi = None
+        self._last_eye_roi = None
 
     def _get_eyeball_kernels(self, roi_min_dim: int) -> list[tuple[float, np.ndarray]]:
         key = (roi_min_dim, self.config.eyeball_radius_fracs)
         if self._kernel_cache_key == key:
             return self._kernels
         kernels: list[tuple[float, np.ndarray]] = []
+        # 4x downsampled matched-filter kernels (~0.15 ms total on CPU)
+        scale = 0.25
         for frac in self.config.eyeball_radius_fracs:
             r_full = max(8.0, roi_min_dim * frac)
-            r = r_full * 0.5  # 2x downsampled space
-            r_out = r + 4.0
+            r = max(2.0, r_full * scale)
+            r_out = r + 2.5
             k_rad = int(math.ceil(r_out))
             yy, xx = np.ogrid[-k_rad : k_rad + 1, -k_rad : k_rad + 1]
             dist2 = xx * xx + yy * yy
             disc = dist2 <= r * r
-            ring = (dist2 > (r + 1.0) ** 2) & (dist2 <= r_out * r_out)
+            ring = (dist2 > (r + 0.5) ** 2) & (dist2 <= r_out * r_out)
             kernel = np.zeros_like(dist2, dtype=np.float32)
             if np.any(ring):
                 kernel[ring] = 1.0 / float(ring.sum())
@@ -90,9 +95,9 @@ class ClassicalPupilTracker(PupilTracker):
         return kernels
 
     def _find_eyeball(self, crop: np.ndarray) -> tuple[float, float, float]:
-        """Locate the circular eyeball (ex, ey, radius) in ROI coordinates."""
+        """Locate the circular eyeball (ex, ey, radius) in ROI coordinates at 4x downsampling."""
         rh, rw = crop.shape[:2]
-        small = cv2.resize(crop, (0, 0), fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA).astype(
+        small = cv2.resize(crop, (0, 0), fx=0.25, fy=0.25, interpolation=cv2.INTER_AREA).astype(
             np.float32
         )
         small = np.clip(small, 0.0, self.config.eyeball_glare_clip)
@@ -100,7 +105,7 @@ class ClassicalPupilTracker(PupilTracker):
         margin = max(2, int(min(sh, sw) * 0.18))
 
         best_score = -1e9
-        best_eye = (rw * 0.5, rh * 0.5, min(rw, rh) * 0.275)
+        best_eye = (rw * 0.5, rh * 0.5, min(rw, rh) * 0.28)
         for r_full, kernel in self._get_eyeball_kernels(min(rw, rh)):
             resp = cv2.filter2D(small, cv2.CV_32F, kernel, borderType=cv2.BORDER_REPLICATE)
             sub = resp[margin : sh - margin, margin : sw - margin]
@@ -110,10 +115,22 @@ class ClassicalPupilTracker(PupilTracker):
             if max_val > best_score:
                 best_score = max_val
                 best_eye = (
-                    float((max_loc[0] + margin) * 2.0),
-                    float((max_loc[1] + margin) * 2.0),
+                    float((max_loc[0] + margin + 0.5) * 4.0),
+                    float((max_loc[1] + margin + 0.5) * 4.0),
                     float(r_full),
                 )
+
+        if self._last_eye_roi is not None and self.config.eyeball_smooth_alpha < 1.0:
+            a = float(np.clip(self.config.eyeball_smooth_alpha, 0.05, 1.0))
+            lx, ly, lr = self._last_eye_roi
+            # Reset smoothing if ROI jumped dramatically
+            if math.hypot(best_eye[0] - lx, best_eye[1] - ly) < min(rw, rh) * 0.25:
+                best_eye = (
+                    a * best_eye[0] + (1.0 - a) * lx,
+                    a * best_eye[1] + (1.0 - a) * ly,
+                    a * best_eye[2] + (1.0 - a) * lr,
+                )
+        self._last_eye_roi = best_eye
         return best_eye
 
     def _suppress_glint(self, work: np.ndarray, eye_mask: np.ndarray) -> np.ndarray:
@@ -146,7 +163,14 @@ class ClassicalPupilTracker(PupilTracker):
                     eye_vals.reshape(-1, 1), 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU
                 )
                 iris_floor = float(np.percentile(eye_vals, 10))
-                thresh_val = max(float(otsu_t), iris_floor + cfg.threshold_offset)
+                pupil_hi = float(np.percentile(eye_vals, 98))
+                # Slight upward bias above Otsu suppresses low-contrast rim specks and +1px halo
+                midpoint = 0.5 * (iris_floor + pupil_hi)
+                thresh_val = max(
+                    float(otsu_t) + 0.15 * max(0.0, pupil_hi - float(otsu_t)),
+                    0.5 * (float(otsu_t) + midpoint),
+                    iris_floor + cfg.threshold_offset,
+                )
             else:
                 otsu_t, _ = cv2.threshold(
                     eye_vals.reshape(-1, 1), 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU
