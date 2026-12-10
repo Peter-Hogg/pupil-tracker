@@ -7,6 +7,7 @@ import threading
 from collections import deque
 from typing import Optional
 
+import cv2
 import numpy as np
 import pyqtgraph as pg
 from PyQt6 import QtCore, QtWidgets
@@ -71,7 +72,7 @@ class PupilTrackerWindow(QtWidgets.QMainWindow):
 
         self._ui_timer = QtCore.QTimer(self)
         self._ui_timer.timeout.connect(self._refresh_ui)
-        self._ui_timer.start(33)  # ~30 Hz UI refresh, independent of tracking FPS
+        self._ui_timer.start(50)  # 20 Hz UI refresh — smooth visually, minimizes GIL contention with tracker
 
     def _build_ui(self, initial_roi: Optional[ROI]) -> None:
         pg.setConfigOptions(imageAxisOrder="row-major", antialias=True)
@@ -363,7 +364,14 @@ class PupilTrackerWindow(QtWidgets.QMainWindow):
         if self._cam_range_locked != (iw, ih):
             self._cam_view.setRange(xRange=(0, iw), yRange=(0, ih), padding=0.0)
             self._cam_range_locked = (iw, ih)
-        self._img_item.setImage(img, autoLevels=False, levels=(0, 255))
+        # Downsample large frames (>640 px wide) for GUI display only so Qt holds the GIL ~4x less,
+        # while mapping the image rect back to native (iw, ih) so ROI/ellipse coordinates stay exact.
+        if iw > 640:
+            disp = cv2.resize(img, (iw // 2, ih // 2), interpolation=cv2.INTER_AREA)
+        else:
+            disp = img
+        self._img_item.setImage(disp, autoLevels=False, levels=(0, 255))
+        self._img_item.setRect(QtCore.QRectF(0, 0, iw, ih))
 
         # Sync ROI box visually if dynamic motion tracking moved it
         if pkt.roi is not None and self.pipeline.roi_follower.config.enabled:
