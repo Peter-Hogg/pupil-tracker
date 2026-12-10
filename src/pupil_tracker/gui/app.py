@@ -171,7 +171,7 @@ class PupilTrackerWindow(QtWidgets.QMainWindow):
         form = QtWidgets.QGridLayout(controls_box)
         right_panel.addWidget(controls_box, stretch=1)
 
-        # Row 0: Mode + Auto threshold + Glint
+        # Row 0: Mode + Fit Shape + Auto threshold + Glint
         self._mode_combo = QtWidgets.QComboBox()
         self._mode_combo.addItems(["bright", "dark"])
         self._mode_combo.setCurrentText(self.tracker.config.mode)
@@ -179,29 +179,34 @@ class PupilTrackerWindow(QtWidgets.QMainWindow):
         form.addWidget(QtWidgets.QLabel("Pupil Mode:"), 0, 0)
         form.addWidget(self._mode_combo, 0, 1)
 
-        self._auto_thresh_cb = QtWidgets.QCheckBox("Auto Threshold")
+        self._shape_combo = QtWidgets.QComboBox()
+        self._shape_combo.addItems(["circle", "ellipse"])
+        self._shape_combo.setCurrentText(self.tracker.config.fit_shape)
+        self._shape_combo.currentTextChanged.connect(self._update_tracker_cfg)
+        form.addWidget(QtWidgets.QLabel("Fit Shape:"), 0, 2)
+        form.addWidget(self._shape_combo, 0, 3)
+
+        # Row 1: Threshold checkboxes & offset/manual
+        self._auto_thresh_cb = QtWidgets.QCheckBox("Auto Thresh")
         self._auto_thresh_cb.setChecked(self.tracker.config.auto_threshold)
         self._auto_thresh_cb.toggled.connect(self._update_tracker_cfg)
-        form.addWidget(self._auto_thresh_cb, 0, 2)
+        form.addWidget(self._auto_thresh_cb, 1, 0)
 
-        self._glint_cb = QtWidgets.QCheckBox("Suppress Glint")
-        self._glint_cb.setChecked(self.tracker.config.suppress_glint)
-        self._glint_cb.toggled.connect(self._update_tracker_cfg)
-        form.addWidget(self._glint_cb, 0, 3)
-
-        # Row 1: Threshold offset & manual threshold
         self._offset_spin = QtWidgets.QDoubleSpinBox()
         self._offset_spin.setRange(1.0, 120.0)
         self._offset_spin.setValue(self.tracker.config.threshold_offset)
         self._offset_spin.valueChanged.connect(self._update_tracker_cfg)
-        form.addWidget(QtWidgets.QLabel("Auto Offset:"), 1, 0)
         form.addWidget(self._offset_spin, 1, 1)
+
+        self._glint_cb = QtWidgets.QCheckBox("Suppress Glint")
+        self._glint_cb.setChecked(self.tracker.config.suppress_glint)
+        self._glint_cb.toggled.connect(self._update_tracker_cfg)
+        form.addWidget(self._glint_cb, 1, 2)
 
         self._manual_thresh_spin = QtWidgets.QSpinBox()
         self._manual_thresh_spin.setRange(1, 254)
         self._manual_thresh_spin.setValue(self.tracker.config.manual_threshold)
         self._manual_thresh_spin.valueChanged.connect(self._update_tracker_cfg)
-        form.addWidget(QtWidgets.QLabel("Manual Thresh:"), 1, 2)
         form.addWidget(self._manual_thresh_spin, 1, 3)
 
         # Row 2: Trigger metric & direction
@@ -333,6 +338,7 @@ class PupilTrackerWindow(QtWidgets.QMainWindow):
 
     def _update_tracker_cfg(self) -> None:
         self.tracker.config.mode = self._mode_combo.currentText()  # type: ignore[assignment]
+        self.tracker.config.fit_shape = self._shape_combo.currentText()  # type: ignore[assignment]
         self.tracker.config.auto_threshold = self._auto_thresh_cb.isChecked()
         self.tracker.config.suppress_glint = self._glint_cb.isChecked()
         self.tracker.config.threshold_offset = float(self._offset_spin.value())

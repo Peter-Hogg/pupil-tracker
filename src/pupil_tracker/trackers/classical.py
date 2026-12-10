@@ -19,6 +19,42 @@ from pupil_tracker.types import Frame, PupilMeasurement, ROI
 from .base import PupilTracker
 
 PupilMode = Literal["bright", "dark"]
+FitShape = Literal["circle", "ellipse"]
+
+
+def _fit_circle(pts: np.ndarray) -> Optional[tuple[float, float, float, float]]:
+    """Closed-form Kasa least-squares circle fit.
+
+    Returns (cx, cy, radius, normalized_residual) or None if degenerate.
+    """
+    xy = pts.reshape(-1, 2).astype(np.float64)
+    if xy.shape[0] < 5:
+        return None
+    x = xy[:, 0]
+    y = xy[:, 1]
+    xm = x.mean()
+    ym = y.mean()
+    u = x - xm
+    v = y - ym
+    suu = float(np.dot(u, u))
+    suv = float(np.dot(u, v))
+    svv = float(np.dot(v, v))
+    det = suu * svv - suv * suv
+    if abs(det) < 1e-9:
+        return None
+    r2 = u * u + v * v
+    suuu_svvu = 0.5 * float(np.dot(r2, u))
+    svvv_suuv = 0.5 * float(np.dot(r2, v))
+    uc = (suuu_svvu * svv - svvv_suuv * suv) / det
+    vc = (suu * svvv_suuv - suv * suuu_svvu) / det
+    r = math.sqrt(max(0.0, uc * uc + vc * vc + (suu + svv) / xy.shape[0]))
+    if not math.isfinite(r) or r <= 1.0:
+        return None
+    cx = xm + uc
+    cy = ym + vc
+    dists = np.hypot(x - cx, y - cy)
+    norm_res = float(np.mean(np.abs(dists - r)) / max(r, 1.0))
+    return float(cx), float(cy), float(r), norm_res
 
 
 def _otsu_and_percentiles_from_hist(hist: np.ndarray, total: int) -> tuple[float, float, float, float, float]:
@@ -53,6 +89,7 @@ class ClassicalTrackerConfig:
     """Tunable parameters for ClassicalPupilTracker."""
 
     mode: PupilMode = "bright"  # "bright" for 2P retroreflection, "dark" for standard IR
+    fit_shape: FitShape = "circle"  # "circle" (default, robust to eyelid clipping) or "ellipse"
     use_eyeball_mask: bool = True  # Stage 1: track eyeball circle/ellipse and mask out surrounding fur
     eyeball_radius_fracs: tuple[float, ...] = (0.25, 0.28, 0.32, 0.38)
     eyeball_aspect_ratio: float = 1.0  # ry / rx (1.0 = circular eye, ~0.65-0.80 = oblique almond eye)
@@ -435,20 +472,31 @@ class ClassicalPupilTracker(PupilTracker):
             if circularity < cfg.min_circularity:
                 continue
 
-            try:
-                (ecx, ecy), (ax1, ax2), angle = cv2.fitEllipse(fit_pts)
-            except cv2.error:
-                continue
+            if cfg.fit_shape == "circle":
+                cfit = _fit_circle(fit_pts)
+                if cfit is None:
+                    continue
+                ecx, ecy, radius, norm_res = cfit
+                major = 2.0 * radius
+                minor = 2.0 * radius
+                angle = 0.0
+                aspect = 1.0
+                ellipse_area = math.pi * radius * radius
+            else:
+                try:
+                    (ecx, ecy), (ax1, ax2), angle = cv2.fitEllipse(fit_pts)
+                except cv2.error:
+                    continue
+                major = max(ax1, ax2)
+                minor = min(ax1, ax2)
+                if major <= 1.0 or minor <= 1.0:
+                    continue
+                aspect = minor / major
+                if aspect < cfg.min_aspect_ratio:
+                    continue
+                ellipse_area = math.pi * (major * 0.5) * (minor * 0.5)
+                norm_res = 0.0
 
-            major = max(ax1, ax2)
-            minor = min(ax1, ax2)
-            if major <= 1.0 or minor <= 1.0:
-                continue
-            aspect = minor / major
-            if aspect < cfg.min_aspect_ratio:
-                continue
-
-            ellipse_area = math.pi * (major * 0.5) * (minor * 0.5)
             if ellipse_area < cfg.min_area_px or ellipse_area > cfg.max_area_px:
                 continue
 
@@ -462,9 +510,19 @@ class ClassicalPupilTracker(PupilTracker):
             dist_norm = dist_center / max_dist
             proximity = max(0.0, 1.0 - dist_norm)
 
-            confidence = float(
-                np.clip(0.45 * min(circularity, 1.0) + 0.35 * fill_ratio + 0.20 * aspect, 0.0, 1.0)
-            )
+            if cfg.fit_shape == "circle":
+                circle_fit_score = max(0.0, 1.0 - 2.5 * norm_res)
+                confidence = float(
+                    np.clip(
+                        0.40 * min(circularity, 1.0) + 0.35 * fill_ratio + 0.25 * circle_fit_score,
+                        0.0,
+                        1.0,
+                    )
+                )
+            else:
+                confidence = float(
+                    np.clip(0.45 * min(circularity, 1.0) + 0.35 * fill_ratio + 0.20 * aspect, 0.0, 1.0)
+                )
             area_weight = min(1.0, math.sqrt(ellipse_area) / max(er * 0.8, 1.0))
             score = confidence * (0.50 + 0.30 * proximity + 0.20 * area_weight)
 
