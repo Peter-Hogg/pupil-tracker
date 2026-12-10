@@ -4,25 +4,31 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass
+import math
 from typing import Literal, Optional
 
 import numpy as np
 
 from pupil_tracker.types import PupilMeasurement, TriggerStatus
 
-TriggerMetric = Literal["area_px", "pct_baseline"]
+TriggerMetric = Literal["radius_px", "area_px", "pct_baseline"]
 TriggerDirection = Literal["above", "below"]
 
 
 @dataclass
 class TriggerConfig:
-    """Parameters governing closed-loop pupil triggering."""
+    """Parameters governing closed-loop pupil triggering.
+
+    When `metric == "radius_px"`, `threshold_on` and `threshold_off` are entered in
+    equivalent pupil radius (px), and comparisons are performed directly in area space
+    against precomputed `pi * r^2` (no per-frame sqrt).
+    """
 
     enabled: bool = True
-    metric: TriggerMetric = "area_px"  # "area_px" or "pct_baseline" (e.g. 120.0 = +20% over baseline)
+    metric: TriggerMetric = "radius_px"
     direction: TriggerDirection = "above"  # "above" (dilation) or "below" (constriction)
-    threshold_on: float = 550.0  # value to cross to fire trigger
-    threshold_off: float = 480.0  # hysteresis reset value
+    threshold_on: float = 11.0  # radius (px), area (px^2), or % baseline depending on `metric`
+    threshold_off: float = 9.5  # hysteresis reset value in the same units as `threshold_on`
     dwell_frames: int = 3  # consecutive frames past threshold_on before firing
     refractory_s: float = 1.0  # minimum time between triggers
     min_confidence: float = 0.55  # reject low-confidence fits as blinks/dropouts
@@ -30,6 +36,20 @@ class TriggerConfig:
     ema_alpha: float = 0.35  # causal EMA smoothing factor (1.0 = no EMA)
     baseline_window: int = 300  # rolling baseline window in valid frames
     max_relative_jump: float = 0.65  # reject single-frame area jumps larger than this fraction
+
+    @property
+    def effective_threshold_on(self) -> float:
+        """Threshold in the plotted/compared metric space (area_px for radius_px & area_px)."""
+        if self.metric == "radius_px":
+            return math.pi * self.threshold_on * self.threshold_on
+        return self.threshold_on
+
+    @property
+    def effective_threshold_off(self) -> float:
+        """Hysteresis reset threshold in the plotted/compared metric space."""
+        if self.metric == "radius_px":
+            return math.pi * self.threshold_off * self.threshold_off
+        return self.threshold_off
 
 
 class TriggerStateMachine:
@@ -106,16 +126,10 @@ class TriggerStateMachine:
 
         fired = False
         if cfg.enabled and np.isfinite(metric_val):
-            past_on = (
-                metric_val >= cfg.threshold_on
-                if cfg.direction == "above"
-                else metric_val <= cfg.threshold_on
-            )
-            past_off = (
-                metric_val <= cfg.threshold_off
-                if cfg.direction == "above"
-                else metric_val >= cfg.threshold_off
-            )
+            eff_on = cfg.effective_threshold_on
+            eff_off = cfg.effective_threshold_off
+            past_on = metric_val >= eff_on if cfg.direction == "above" else metric_val <= eff_on
+            past_off = metric_val <= eff_off if cfg.direction == "above" else metric_val >= eff_off
 
             if not self._state_high:
                 if past_on:

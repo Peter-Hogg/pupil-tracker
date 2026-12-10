@@ -102,7 +102,7 @@ class PupilTrackerWindow(QtWidgets.QMainWindow):
 
         self._ellipse_curve = self._cam_view.plot(pen=pg.mkPen("#00ff66", width=2))
         self._center_scatter = pg.ScatterPlotItem(
-            size=8, pen=pg.mkPen("#00ff66"), brush=pg.mkBrush("#00ff66")
+            size=9, symbol="+", pen=pg.mkPen("#00ff66", width=1.5), brush=None
         )
         self._cam_view.addItem(self._center_scatter)
         left_splitter.addWidget(self._cam_view)
@@ -140,12 +140,12 @@ class PupilTrackerWindow(QtWidgets.QMainWindow):
         self._trace_plot.addItem(self._trig_scatter)
 
         self._line_on = pg.InfiniteLine(
-            pos=self.trigger_sm.config.threshold_on,
+            pos=self.trigger_sm.config.effective_threshold_on,
             angle=0,
             pen=pg.mkPen("#ff3366", width=1.5, style=QtCore.Qt.PenStyle.DashLine),
         )
         self._line_off = pg.InfiniteLine(
-            pos=self.trigger_sm.config.threshold_off,
+            pos=self.trigger_sm.config.effective_threshold_off,
             angle=0,
             pen=pg.mkPen("#ffaa00", width=1.2, style=QtCore.Qt.PenStyle.DotLine),
         )
@@ -193,10 +193,10 @@ class PupilTrackerWindow(QtWidgets.QMainWindow):
 
         # Row 2: Trigger metric & direction
         self._metric_combo = QtWidgets.QComboBox()
-        self._metric_combo.addItems(["area_px", "pct_baseline"])
+        self._metric_combo.addItems(["radius_px", "area_px", "pct_baseline"])
         self._metric_combo.setCurrentText(self.trigger_sm.config.metric)
         self._metric_combo.currentTextChanged.connect(self._update_trigger_cfg)
-        form.addWidget(QtWidgets.QLabel("Trigger Metric:"), 2, 0)
+        form.addWidget(QtWidgets.QLabel("Trigger Units:"), 2, 0)
         form.addWidget(self._metric_combo, 2, 1)
 
         self._dir_combo = QtWidgets.QComboBox()
@@ -207,20 +207,22 @@ class PupilTrackerWindow(QtWidgets.QMainWindow):
         form.addWidget(self._dir_combo, 2, 3)
 
         # Row 3: Threshold On / Off
+        self._thresh_on_label = QtWidgets.QLabel("Radius ON (px):")
         self._thresh_on_spin = QtWidgets.QDoubleSpinBox()
         self._thresh_on_spin.setRange(0.0, 20000.0)
-        self._thresh_on_spin.setSingleStep(10.0)
+        self._thresh_on_spin.setSingleStep(0.5)
         self._thresh_on_spin.setValue(self.trigger_sm.config.threshold_on)
         self._thresh_on_spin.valueChanged.connect(self._update_trigger_cfg)
-        form.addWidget(QtWidgets.QLabel("Thresh ON:"), 3, 0)
+        form.addWidget(self._thresh_on_label, 3, 0)
         form.addWidget(self._thresh_on_spin, 3, 1)
 
+        self._thresh_off_label = QtWidgets.QLabel("Radius OFF (px):")
         self._thresh_off_spin = QtWidgets.QDoubleSpinBox()
         self._thresh_off_spin.setRange(0.0, 20000.0)
-        self._thresh_off_spin.setSingleStep(10.0)
+        self._thresh_off_spin.setSingleStep(0.5)
         self._thresh_off_spin.setValue(self.trigger_sm.config.threshold_off)
         self._thresh_off_spin.valueChanged.connect(self._update_trigger_cfg)
-        form.addWidget(QtWidgets.QLabel("Thresh OFF:"), 3, 2)
+        form.addWidget(self._thresh_off_label, 3, 2)
         form.addWidget(self._thresh_off_spin, 3, 3)
 
         # Row 4: Dwell & Refractory
@@ -239,8 +241,13 @@ class PupilTrackerWindow(QtWidgets.QMainWindow):
         form.addWidget(QtWidgets.QLabel("Refractory (s):"), 4, 2)
         form.addWidget(self._refrac_spin, 4, 3)
 
-        # Row 5: Playback & status
+        # Row 5: Motion tracking, playback & status
         btn_row = QtWidgets.QHBoxLayout()
+        self._motion_cb = QtWidgets.QCheckBox("Motion-Track ROI")
+        self._motion_cb.setChecked(self.pipeline.roi_follower.config.enabled)
+        self._motion_cb.toggled.connect(self._on_motion_toggled)
+        btn_row.addWidget(self._motion_cb)
+
         self._pause_btn = QtWidgets.QPushButton("Pause")
         self._pause_btn.setCheckable(True)
         self._pause_btn.toggled.connect(self._on_pause_toggled)
@@ -254,6 +261,31 @@ class PupilTrackerWindow(QtWidgets.QMainWindow):
 
         self._status_label = QtWidgets.QLabel("Waiting for frames...")
         right_panel.addWidget(self._status_label)
+        self._sync_threshold_labels()
+
+    def _on_motion_toggled(self, checked: bool) -> None:
+        self.pipeline.roi_follower.config.enabled = checked
+
+    def _sync_threshold_labels(self) -> None:
+        metric = self.trigger_sm.config.metric
+        if metric == "radius_px":
+            self._thresh_on_label.setText("Radius ON (px):")
+            self._thresh_off_label.setText("Radius OFF (px):")
+            self._thresh_on_spin.setSingleStep(0.5)
+            self._thresh_off_spin.setSingleStep(0.5)
+            self._trace_plot.setLabel("left", "Pupil Area (px²)")
+        elif metric == "area_px":
+            self._thresh_on_label.setText("Area ON (px²):")
+            self._thresh_off_label.setText("Area OFF (px²):")
+            self._thresh_on_spin.setSingleStep(10.0)
+            self._thresh_off_spin.setSingleStep(10.0)
+            self._trace_plot.setLabel("left", "Pupil Area (px²)")
+        else:
+            self._thresh_on_label.setText("Baseline ON (%):")
+            self._thresh_off_label.setText("Baseline OFF (%):")
+            self._thresh_on_spin.setSingleStep(5.0)
+            self._thresh_off_spin.setSingleStep(5.0)
+            self._trace_plot.setLabel("left", "% Baseline")
 
     def _on_roi_changed(self) -> None:
         pos = self._roi_widget.pos()
@@ -274,8 +306,9 @@ class PupilTrackerWindow(QtWidgets.QMainWindow):
         self.trigger_sm.config.threshold_off = float(self._thresh_off_spin.value())
         self.trigger_sm.config.dwell_frames = int(self._dwell_spin.value())
         self.trigger_sm.config.refractory_s = float(self._refrac_spin.value())
-        self._line_on.setValue(self.trigger_sm.config.threshold_on)
-        self._line_off.setValue(self.trigger_sm.config.threshold_off)
+        self._sync_threshold_labels()
+        self._line_on.setValue(self.trigger_sm.config.effective_threshold_on)
+        self._line_off.setValue(self.trigger_sm.config.effective_threshold_off)
 
     def _on_pause_toggled(self, checked: bool) -> None:
         if isinstance(self.source, FolderReplaySource):
@@ -304,6 +337,14 @@ class PupilTrackerWindow(QtWidgets.QMainWindow):
         img = pkt.frame.image
         self._img_item.setImage(img, autoLevels=False, levels=(0, 255))
 
+        # Sync ROI box visually if dynamic motion tracking moved it
+        if pkt.roi is not None and self.pipeline.roi_follower.config.enabled:
+            cur_pos = self._roi_widget.pos()
+            if abs(cur_pos.x() - pkt.roi.x) >= 1.0 or abs(cur_pos.y() - pkt.roi.y) >= 1.0:
+                self._roi_widget.blockSignals(True)
+                self._roi_widget.setPos([pkt.roi.x, pkt.roi.y], update=True)
+                self._roi_widget.blockSignals(False)
+
         m = pkt.measurement
         if m.debug_mask is not None:
             self._mask_item.setImage(m.debug_mask, autoLevels=False, levels=(0, 255))
@@ -331,7 +372,7 @@ class PupilTrackerWindow(QtWidgets.QMainWindow):
             n_trig = self._total_triggers
 
         if times.size > 0:
-            if self.trigger_sm.config.metric == "area_px":
+            if self.trigger_sm.config.metric in ("area_px", "radius_px"):
                 self._raw_curve.setData(times, raw)
             else:
                 self._raw_curve.setData([], [])

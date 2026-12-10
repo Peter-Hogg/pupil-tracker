@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional
 
+from pupil_tracker.roi_tracker import DynamicROIFollower, ROIFollowerConfig
 from pupil_tracker.sources.base import FrameSource
 from pupil_tracker.trackers.base import PupilTracker
 from pupil_tracker.triggers.outputs import MockTrigger, TriggerOutput
@@ -40,6 +41,7 @@ class RealTimePipeline:
         trigger_sm: TriggerStateMachine,
         trigger_out: Optional[TriggerOutput] = None,
         roi: Optional[ROI] = None,
+        roi_follower: Optional[DynamicROIFollower] = None,
         csv_path: Optional[str | Path] = None,
         on_packet: Optional[Callable[[PipelinePacket], None]] = None,
     ) -> None:
@@ -48,9 +50,11 @@ class RealTimePipeline:
         self.trigger_sm = trigger_sm
         self.trigger_out = trigger_out or MockTrigger()
         self.on_packet = on_packet
+        self.roi_follower = roi_follower or DynamicROIFollower(ROIFollowerConfig(enabled=True))
 
         self._roi_lock = threading.Lock()
         self._roi: Optional[ROI] = roi
+        self.roi_follower.sync_manual(roi)
 
         self._csv_path = Path(csv_path) if csv_path else None
         self._stop_event = threading.Event()
@@ -67,6 +71,7 @@ class RealTimePipeline:
     def set_roi(self, roi: Optional[ROI]) -> None:
         with self._roi_lock:
             self._roi = roi
+            self.roi_follower.sync_manual(roi)
 
     def get_roi(self) -> Optional[ROI]:
         with self._roi_lock:
@@ -138,6 +143,15 @@ class RealTimePipeline:
             trig = self.trigger_sm.update(measurement)
             if trig.fired:
                 self.trigger_out.fire(frame.index, frame.timestamp_s)
+
+            # Update dynamic ROI for next frame (frozen automatically on blinks)
+            if roi is not None:
+                fh, fw = frame.image.shape[:2]
+                next_roi = self.roi_follower.update(roi, measurement, fw, fh)
+                if next_roi is not None and next_roi != roi:
+                    with self._roi_lock:
+                        self._roi = next_roi
+                    roi = next_roi
 
             self.processed_frames += 1
             packet = PipelinePacket(

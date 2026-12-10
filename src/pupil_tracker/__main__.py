@@ -48,6 +48,7 @@ def _run_benchmark(args: argparse.Namespace) -> int:
     )
     trig_sm = TriggerStateMachine(
         TriggerConfig(
+            metric=args.metric,
             threshold_on=args.threshold_on,
             threshold_off=args.threshold_off,
         )
@@ -146,8 +147,14 @@ def main() -> int:
         p.add_argument("--mode", choices=["bright", "dark"], default="bright")
         p.add_argument("--offset", type=float, default=18.0, help="Auto threshold offset")
         p.add_argument("--roi", type=str, default="85,60,128,128", help="ROI as x,y,w,h")
-        p.add_argument("--threshold-on", type=float, default=550.0)
-        p.add_argument("--threshold-off", type=float, default=480.0)
+        p.add_argument(
+            "--metric",
+            choices=["radius_px", "area_px", "pct_baseline"],
+            default="radius_px",
+            help="Units for trigger thresholds (radius_px compares in area space via pi*r^2)",
+        )
+        p.add_argument("--threshold-on", type=float, default=11.0)
+        p.add_argument("--threshold-off", type=float, default=9.5)
         p.add_argument("--serial-port", type=str, default=None, help="e.g. COM3 or /dev/ttyACM0")
         p.add_argument("--out", type=str, default=None, help="Optional CSV or QC output directory")
         p.add_argument("--no-glint", action="store_true", help="Disable specular glint inpainting")
@@ -193,6 +200,7 @@ def main() -> int:
     )
     trig_sm = TriggerStateMachine(
         TriggerConfig(
+            metric=args.metric,
             threshold_on=args.threshold_on,
             threshold_off=args.threshold_off,
         )
