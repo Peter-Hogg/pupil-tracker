@@ -55,6 +55,10 @@ class PupilMeasurement:
     confidence: float = 0.0
     processing_ms: float = 0.0
     reason: str = ""
+    # Optional tracked eyeball circle in full-frame pixel coordinates
+    eye_x: float = np.nan
+    eye_y: float = np.nan
+    eye_radius: float = np.nan
     # Optional debug mask in ROI coordinates (not logged to CSV)
     debug_mask: Optional[np.ndarray] = field(default=None, repr=False)
 

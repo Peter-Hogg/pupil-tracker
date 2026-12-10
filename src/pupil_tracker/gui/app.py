@@ -100,6 +100,9 @@ class PupilTrackerWindow(QtWidgets.QMainWindow):
         self._cam_view.addItem(self._roi_widget)
         self.pipeline.set_roi(ROI(rx, ry, rw, rh))
 
+        self._eye_curve = self._cam_view.plot(
+            pen=pg.mkPen("#00d4ff", width=1.2, style=QtCore.Qt.PenStyle.DashLine)
+        )
         self._ellipse_curve = self._cam_view.plot(pen=pg.mkPen("#00ff66", width=2))
         self._center_scatter = pg.ScatterPlotItem(
             size=9, symbol="+", pen=pg.mkPen("#00ff66", width=1.5), brush=None
@@ -348,6 +351,13 @@ class PupilTrackerWindow(QtWidgets.QMainWindow):
         m = pkt.measurement
         if m.debug_mask is not None:
             self._mask_item.setImage(m.debug_mask, autoLevels=False, levels=(0, 255))
+
+        if math.isfinite(m.eye_x) and math.isfinite(m.eye_y) and math.isfinite(m.eye_radius):
+            theta = np.linspace(0, 2.0 * math.pi, 64)
+            r_mask = m.eye_radius * self.tracker.config.eyeball_mask_shrink
+            self._eye_curve.setData(m.eye_x + r_mask * np.cos(theta), m.eye_y + r_mask * np.sin(theta))
+        else:
+            self._eye_curve.setData([], [])
 
         if m.valid:
             theta = np.linspace(0, 2.0 * math.pi, 64)

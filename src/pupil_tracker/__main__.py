@@ -145,7 +145,7 @@ def main() -> int:
         p.add_argument("--camera-index", type=int, default=0)
         p.add_argument("--fps", type=float, default=30.0)
         p.add_argument("--mode", choices=["bright", "dark"], default="bright")
-        p.add_argument("--offset", type=float, default=18.0, help="Auto threshold offset")
+        p.add_argument("--offset", type=float, default=12.0, help="Min contrast floor above/below iris")
         p.add_argument("--roi", type=str, default="85,60,128,128", help="ROI as x,y,w,h")
         p.add_argument(
             "--metric",

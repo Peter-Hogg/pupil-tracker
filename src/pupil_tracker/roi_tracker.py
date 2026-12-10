@@ -47,7 +47,15 @@ class DynamicROIFollower:
         cfg = self.config
         if roi is None or not cfg.enabled:
             return roi
-        if not measurement.valid or measurement.confidence < cfg.min_confidence:
+
+        # Prefer tracking the eyeball center (stable across pupil dilations/saccades),
+        # falling back to valid pupil center.
+        has_eye = math.isfinite(measurement.eye_x) and math.isfinite(measurement.eye_y)
+        if has_eye and (measurement.valid or measurement.confidence >= cfg.min_confidence):
+            target_x, target_y = measurement.eye_x, measurement.eye_y
+        elif measurement.valid and measurement.confidence >= cfg.min_confidence:
+            target_x, target_y = measurement.center_x, measurement.center_y
+        else:
             # Freeze ROI during blinks / dropouts
             return roi
 
@@ -57,8 +65,8 @@ class DynamicROIFollower:
 
         roi_cx = self._fx + roi.w * 0.5
         roi_cy = self._fy + roi.h * 0.5
-        dx = measurement.center_x - roi_cx
-        dy = measurement.center_y - roi_cy
+        dx = target_x - roi_cx
+        dy = target_y - roi_cy
         dist = math.hypot(dx, dy)
         if dist <= cfg.deadband_px:
             return roi

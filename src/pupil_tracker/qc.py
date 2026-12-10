@@ -62,7 +62,7 @@ def _profile_single_frame(
     frame: Frame,
     roi: ROI,
 ) -> tuple[PupilMeasurement, float, float, float]:
-    """Run tracker and also measure approximate stage timings (glint, seg, fit)."""
+    """Run tracker and measure stage timings (eyeball+glint, segmentation, fit)."""
     cfg = tracker.config
     img = frame.image
     h_full, w_full = img.shape[:2]
@@ -70,32 +70,41 @@ def _profile_single_frame(
     crop = img[c_roi.y : c_roi.y + c_roi.h, c_roi.x : c_roi.x + c_roi.w]
     rh, rw = crop.shape[:2]
 
-    # Measure glint stage
+    # Measure eyeball detection + glint stage
     t0 = time.perf_counter()
+    if cfg.use_eyeball_mask:
+        ex, ey, er = tracker._find_eyeball(crop)
+        eye_mask = np.zeros((rh, rw), dtype=np.uint8)
+        cv2.circle(
+            eye_mask,
+            (int(round(ex)), int(round(ey))),
+            max(6, int(round(er * cfg.eyeball_mask_shrink))),
+            255,
+            -1,
+        )
+    else:
+        eye_mask = np.full((rh, rw), 255, dtype=np.uint8)
     work = crop.copy()
     if cfg.suppress_glint:
-        work = tracker._suppress_glint(work)
+        work = tracker._suppress_glint(work, eye_mask)
     t1 = time.perf_counter()
 
     # Measure blur + threshold + morph
     k = cfg.blur_ksize
     blurred = cv2.GaussianBlur(work, (k | 1, k | 1), 0) if k >= 3 else work
-    mask = tracker._segment(blurred)
+    mask = tracker._segment(blurred, eye_mask)
     mk = cfg.morph_ksize
     if mk >= 3:
-        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (mk, mk))
-        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
-        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
+        k_open = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (mk, mk))
+        k_close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (mk + 2, mk + 2))
+        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, k_open)
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, k_close)
     t2 = time.perf_counter()
 
-    # Run actual tracker.track for exact measurement and total time
     m = tracker.track(frame, roi=roi)
-    t3 = time.perf_counter()
-
     glint_ms = (t1 - t0) * 1000.0
     seg_ms = (t2 - t1) * 1000.0
     fit_ms = max(0.0, m.processing_ms - glint_ms - seg_ms)
-    _ = t3
     return m, glint_ms, seg_ms, fit_ms
 
 
