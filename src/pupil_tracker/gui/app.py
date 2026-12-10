@@ -183,7 +183,7 @@ class PupilTrackerWindow(QtWidgets.QMainWindow):
         self._shape_combo.addItems(["circle", "ellipse"])
         self._shape_combo.setCurrentText(self.tracker.config.fit_shape)
         self._shape_combo.currentTextChanged.connect(self._update_tracker_cfg)
-        form.addWidget(QtWidgets.QLabel("Fit Shape:"), 0, 2)
+        form.addWidget(QtWidgets.QLabel("Pupil Shape:"), 0, 2)
         form.addWidget(self._shape_combo, 0, 3)
 
         # Row 1: Threshold checkboxes & offset/manual
@@ -259,18 +259,28 @@ class PupilTrackerWindow(QtWidgets.QMainWindow):
         form.addWidget(QtWidgets.QLabel("Refractory (s):"), 4, 2)
         form.addWidget(self._refrac_spin, 4, 3)
 
-        # Row 5: Eyeball mask aspect & motion tracking
+        # Row 5: Eye mask shape (circle/ellipse) + aspect + toggle
         self._eye_mask_cb = QtWidgets.QCheckBox("Eye Mask")
         self._eye_mask_cb.setChecked(self.tracker.config.use_eyeball_mask)
         self._eye_mask_cb.toggled.connect(self._update_tracker_cfg)
         form.addWidget(self._eye_mask_cb, 5, 0)
 
+        self._eye_shape_combo = QtWidgets.QComboBox()
+        self._eye_shape_combo.addItems(["circle", "ellipse"])
+        init_eye_shape = (
+            "circle" if abs(self.tracker.config.eyeball_aspect_ratio - 1.0) < 0.02 else "ellipse"
+        )
+        self._eye_shape_combo.setCurrentText(init_eye_shape)
+        self._eye_shape_combo.currentTextChanged.connect(self._on_eye_shape_changed)
+        form.addWidget(self._eye_shape_combo, 5, 1)
+
         self._eye_aspect_spin = QtWidgets.QDoubleSpinBox()
         self._eye_aspect_spin.setRange(0.45, 1.25)
         self._eye_aspect_spin.setSingleStep(0.05)
+        self._eye_aspect_spin.setPrefix("ry/rx: ")
         self._eye_aspect_spin.setValue(self.tracker.config.eyeball_aspect_ratio)
+        self._eye_aspect_spin.setEnabled(init_eye_shape == "ellipse")
         self._eye_aspect_spin.valueChanged.connect(self._update_tracker_cfg)
-        form.addWidget(QtWidgets.QLabel("Eye Aspect (ry/rx):"), 5, 1)
         form.addWidget(self._eye_aspect_spin, 5, 2)
 
         self._motion_cb = QtWidgets.QCheckBox("Motion-Track ROI")
@@ -336,6 +346,17 @@ class PupilTrackerWindow(QtWidgets.QMainWindow):
         size = self._roi_widget.size()
         self.pipeline.set_roi(ROI(int(pos.x()), int(pos.y()), int(size.x()), int(size.y())))
 
+    def _on_eye_shape_changed(self, shape: str) -> None:
+        is_ellipse = shape == "ellipse"
+        self._eye_aspect_spin.setEnabled(is_ellipse)
+        self._eye_aspect_spin.blockSignals(True)
+        if not is_ellipse:
+            self._eye_aspect_spin.setValue(1.0)
+        elif abs(self._eye_aspect_spin.value() - 1.0) < 0.02:
+            self._eye_aspect_spin.setValue(0.70)
+        self._eye_aspect_spin.blockSignals(False)
+        self._update_tracker_cfg()
+
     def _update_tracker_cfg(self) -> None:
         self.tracker.config.mode = self._mode_combo.currentText()  # type: ignore[assignment]
         self.tracker.config.fit_shape = self._shape_combo.currentText()  # type: ignore[assignment]
@@ -344,7 +365,11 @@ class PupilTrackerWindow(QtWidgets.QMainWindow):
         self.tracker.config.threshold_offset = float(self._offset_spin.value())
         self.tracker.config.manual_threshold = int(self._manual_thresh_spin.value())
         self.tracker.config.use_eyeball_mask = self._eye_mask_cb.isChecked()
-        self.tracker.config.eyeball_aspect_ratio = float(self._eye_aspect_spin.value())
+        self.tracker.config.eyeball_aspect_ratio = (
+            1.0
+            if self._eye_shape_combo.currentText() == "circle"
+            else float(self._eye_aspect_spin.value())
+        )
 
     def _update_trigger_cfg(self) -> None:
         self.trigger_sm.config.metric = self._metric_combo.currentText()  # type: ignore[assignment]
