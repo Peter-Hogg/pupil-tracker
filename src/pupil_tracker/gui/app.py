@@ -1,0 +1,379 @@
+"""PyQt6 + pyqtgraph real-time pupil tracking and trigger dashboard."""
+
+from __future__ import annotations
+
+import math
+import threading
+from collections import deque
+from typing import Optional
+
+import numpy as np
+import pyqtgraph as pg
+from PyQt6 import QtCore, QtWidgets
+
+from pupil_tracker.pipeline import PipelinePacket, RealTimePipeline
+from pupil_tracker.sources.base import FrameSource
+from pupil_tracker.sources.folder import FolderReplaySource
+from pupil_tracker.trackers.classical import ClassicalPupilTracker
+from pupil_tracker.triggers.outputs import TriggerOutput
+from pupil_tracker.triggers.state_machine import TriggerStateMachine
+from pupil_tracker.types import ROI
+
+
+class PupilTrackerWindow(QtWidgets.QMainWindow):
+    """Live viewer with draggable ROI, ellipse overlay, scrolling trace, and trigger controls."""
+
+    def __init__(
+        self,
+        source: FrameSource,
+        tracker: ClassicalPupilTracker,
+        trigger_sm: TriggerStateMachine,
+        trigger_out: Optional[TriggerOutput] = None,
+        initial_roi: Optional[ROI] = None,
+        csv_path: Optional[str] = None,
+        history_len: int = 400,
+    ) -> None:
+        super().__init__()
+        self.setWindowTitle("Pupil Tracker — Real-Time Closed-Loop Monitor")
+        self.resize(1280, 760)
+
+        self.source = source
+        self.tracker = tracker
+        self.tracker.config.return_debug_mask = True
+        self.trigger_sm = trigger_sm
+
+        self._latest_lock = threading.Lock()
+        self._latest_packet: Optional[PipelinePacket] = None
+        self._trace_lock = threading.Lock()
+        self._times: deque[float] = deque(maxlen=history_len)
+        self._raw_vals: deque[float] = deque(maxlen=history_len)
+        self._smooth_vals: deque[float] = deque(maxlen=history_len)
+        self._trigger_times: deque[float] = deque(maxlen=100)
+        self._trigger_vals: deque[float] = deque(maxlen=100)
+        self._total_triggers = 0
+        self._roi_initialized = False
+
+        self.pipeline = RealTimePipeline(
+            source=source,
+            tracker=tracker,
+            trigger_sm=trigger_sm,
+            trigger_out=trigger_out,
+            roi=initial_roi,
+            csv_path=csv_path,
+            on_packet=self._on_packet,
+        )
+
+        self._build_ui(initial_roi)
+        self.pipeline.start()
+
+        self._ui_timer = QtCore.QTimer(self)
+        self._ui_timer.timeout.connect(self._refresh_ui)
+        self._ui_timer.start(33)  # ~30 Hz UI refresh, independent of tracking FPS
+
+    def _build_ui(self, initial_roi: Optional[ROI]) -> None:
+        pg.setConfigOptions(imageAxisOrder="row-major", antialias=True)
+        central = QtWidgets.QWidget()
+        self.setCentralWidget(central)
+        root_layout = QtWidgets.QHBoxLayout(central)
+
+        # --- Left: Live camera + ROI + fitted ellipse + debug mask ---
+        left_splitter = QtWidgets.QSplitter(QtCore.Qt.Orientation.Vertical)
+        root_layout.addWidget(left_splitter, stretch=3)
+
+        self._cam_view = pg.PlotWidget(title="Live Stream (drag/resize yellow ROI around eye)")
+        self._cam_view.setAspectLocked(True)
+        self._cam_view.invertY(True)
+        self._img_item = pg.ImageItem()
+        self._cam_view.addItem(self._img_item)
+
+        rx, ry, rw, rh = (
+            (initial_roi.x, initial_roi.y, initial_roi.w, initial_roi.h)
+            if initial_roi is not None
+            else (95, 75, 105, 105)
+        )
+        self._roi_widget = pg.RectROI(
+            [rx, ry],
+            [rw, rh],
+            pen=pg.mkPen("y", width=2),
+        )
+        self._roi_widget.sigRegionChanged.connect(self._on_roi_changed)
+        self._cam_view.addItem(self._roi_widget)
+        self.pipeline.set_roi(ROI(rx, ry, rw, rh))
+
+        self._ellipse_curve = self._cam_view.plot(pen=pg.mkPen("#00ff66", width=2))
+        self._center_scatter = pg.ScatterPlotItem(
+            size=8, pen=pg.mkPen("#00ff66"), brush=pg.mkBrush("#00ff66")
+        )
+        self._cam_view.addItem(self._center_scatter)
+        left_splitter.addWidget(self._cam_view)
+
+        # Debug segmentation mask view
+        self._mask_view = pg.PlotWidget(title="ROI Segmentation Mask")
+        self._mask_view.setAspectLocked(True)
+        self._mask_view.invertY(True)
+        self._mask_item = pg.ImageItem()
+        self._mask_view.addItem(self._mask_item)
+        left_splitter.addWidget(self._mask_view)
+        left_splitter.setSizes([520, 220])
+
+        # --- Right: Live pupil trace + controls ---
+        right_panel = QtWidgets.QVBoxLayout()
+        root_layout.addLayout(right_panel, stretch=3)
+
+        self._trace_plot = pg.PlotWidget(title="Pupil Size & Closed-Loop Trigger")
+        self._trace_plot.setLabel("bottom", "Time (s)")
+        self._trace_plot.setLabel("left", "Metric")
+        self._trace_plot.addLegend()
+        self._raw_curve = self._trace_plot.plot(
+            pen=pg.mkPen((120, 180, 255, 120), width=1), name="Raw area"
+        )
+        self._smooth_curve = self._trace_plot.plot(
+            pen=pg.mkPen("#00e5ff", width=2), name="Smoothed / Metric"
+        )
+        self._trig_scatter = pg.ScatterPlotItem(
+            size=11,
+            symbol="t",
+            pen=pg.mkPen("#ff3366", width=2),
+            brush=pg.mkBrush("#ff3366"),
+            name="Trigger fired",
+        )
+        self._trace_plot.addItem(self._trig_scatter)
+
+        self._line_on = pg.InfiniteLine(
+            pos=self.trigger_sm.config.threshold_on,
+            angle=0,
+            pen=pg.mkPen("#ff3366", width=1.5, style=QtCore.Qt.PenStyle.DashLine),
+        )
+        self._line_off = pg.InfiniteLine(
+            pos=self.trigger_sm.config.threshold_off,
+            angle=0,
+            pen=pg.mkPen("#ffaa00", width=1.2, style=QtCore.Qt.PenStyle.DotLine),
+        )
+        self._trace_plot.addItem(self._line_on)
+        self._trace_plot.addItem(self._line_off)
+        right_panel.addWidget(self._trace_plot, stretch=2)
+
+        # Controls group
+        controls_box = QtWidgets.QGroupBox("Tracker & Trigger Controls")
+        form = QtWidgets.QGridLayout(controls_box)
+        right_panel.addWidget(controls_box, stretch=1)
+
+        # Row 0: Mode + Auto threshold + Glint
+        self._mode_combo = QtWidgets.QComboBox()
+        self._mode_combo.addItems(["bright", "dark"])
+        self._mode_combo.setCurrentText(self.tracker.config.mode)
+        self._mode_combo.currentTextChanged.connect(self._update_tracker_cfg)
+        form.addWidget(QtWidgets.QLabel("Pupil Mode:"), 0, 0)
+        form.addWidget(self._mode_combo, 0, 1)
+
+        self._auto_thresh_cb = QtWidgets.QCheckBox("Auto Threshold")
+        self._auto_thresh_cb.setChecked(self.tracker.config.auto_threshold)
+        self._auto_thresh_cb.toggled.connect(self._update_tracker_cfg)
+        form.addWidget(self._auto_thresh_cb, 0, 2)
+
+        self._glint_cb = QtWidgets.QCheckBox("Suppress Glint")
+        self._glint_cb.setChecked(self.tracker.config.suppress_glint)
+        self._glint_cb.toggled.connect(self._update_tracker_cfg)
+        form.addWidget(self._glint_cb, 0, 3)
+
+        # Row 1: Threshold offset & manual threshold
+        self._offset_spin = QtWidgets.QDoubleSpinBox()
+        self._offset_spin.setRange(1.0, 120.0)
+        self._offset_spin.setValue(self.tracker.config.threshold_offset)
+        self._offset_spin.valueChanged.connect(self._update_tracker_cfg)
+        form.addWidget(QtWidgets.QLabel("Auto Offset:"), 1, 0)
+        form.addWidget(self._offset_spin, 1, 1)
+
+        self._manual_thresh_spin = QtWidgets.QSpinBox()
+        self._manual_thresh_spin.setRange(1, 254)
+        self._manual_thresh_spin.setValue(self.tracker.config.manual_threshold)
+        self._manual_thresh_spin.valueChanged.connect(self._update_tracker_cfg)
+        form.addWidget(QtWidgets.QLabel("Manual Thresh:"), 1, 2)
+        form.addWidget(self._manual_thresh_spin, 1, 3)
+
+        # Row 2: Trigger metric & direction
+        self._metric_combo = QtWidgets.QComboBox()
+        self._metric_combo.addItems(["area_px", "pct_baseline"])
+        self._metric_combo.setCurrentText(self.trigger_sm.config.metric)
+        self._metric_combo.currentTextChanged.connect(self._update_trigger_cfg)
+        form.addWidget(QtWidgets.QLabel("Trigger Metric:"), 2, 0)
+        form.addWidget(self._metric_combo, 2, 1)
+
+        self._dir_combo = QtWidgets.QComboBox()
+        self._dir_combo.addItems(["above", "below"])
+        self._dir_combo.setCurrentText(self.trigger_sm.config.direction)
+        self._dir_combo.currentTextChanged.connect(self._update_trigger_cfg)
+        form.addWidget(QtWidgets.QLabel("Direction:"), 2, 2)
+        form.addWidget(self._dir_combo, 2, 3)
+
+        # Row 3: Threshold On / Off
+        self._thresh_on_spin = QtWidgets.QDoubleSpinBox()
+        self._thresh_on_spin.setRange(0.0, 20000.0)
+        self._thresh_on_spin.setSingleStep(10.0)
+        self._thresh_on_spin.setValue(self.trigger_sm.config.threshold_on)
+        self._thresh_on_spin.valueChanged.connect(self._update_trigger_cfg)
+        form.addWidget(QtWidgets.QLabel("Thresh ON:"), 3, 0)
+        form.addWidget(self._thresh_on_spin, 3, 1)
+
+        self._thresh_off_spin = QtWidgets.QDoubleSpinBox()
+        self._thresh_off_spin.setRange(0.0, 20000.0)
+        self._thresh_off_spin.setSingleStep(10.0)
+        self._thresh_off_spin.setValue(self.trigger_sm.config.threshold_off)
+        self._thresh_off_spin.valueChanged.connect(self._update_trigger_cfg)
+        form.addWidget(QtWidgets.QLabel("Thresh OFF:"), 3, 2)
+        form.addWidget(self._thresh_off_spin, 3, 3)
+
+        # Row 4: Dwell & Refractory
+        self._dwell_spin = QtWidgets.QSpinBox()
+        self._dwell_spin.setRange(1, 60)
+        self._dwell_spin.setValue(self.trigger_sm.config.dwell_frames)
+        self._dwell_spin.valueChanged.connect(self._update_trigger_cfg)
+        form.addWidget(QtWidgets.QLabel("Dwell (frames):"), 4, 0)
+        form.addWidget(self._dwell_spin, 4, 1)
+
+        self._refrac_spin = QtWidgets.QDoubleSpinBox()
+        self._refrac_spin.setRange(0.0, 60.0)
+        self._refrac_spin.setSingleStep(0.1)
+        self._refrac_spin.setValue(self.trigger_sm.config.refractory_s)
+        self._refrac_spin.valueChanged.connect(self._update_trigger_cfg)
+        form.addWidget(QtWidgets.QLabel("Refractory (s):"), 4, 2)
+        form.addWidget(self._refrac_spin, 4, 3)
+
+        # Row 5: Playback & status
+        btn_row = QtWidgets.QHBoxLayout()
+        self._pause_btn = QtWidgets.QPushButton("Pause")
+        self._pause_btn.setCheckable(True)
+        self._pause_btn.toggled.connect(self._on_pause_toggled)
+        self._pause_btn.setEnabled(isinstance(self.source, FolderReplaySource))
+        btn_row.addWidget(self._pause_btn)
+
+        self._reset_btn = QtWidgets.QPushButton("Reset Baseline")
+        self._reset_btn.clicked.connect(self.trigger_sm.reset)
+        btn_row.addWidget(self._reset_btn)
+        form.addLayout(btn_row, 5, 0, 1, 4)
+
+        self._status_label = QtWidgets.QLabel("Waiting for frames...")
+        right_panel.addWidget(self._status_label)
+
+    def _on_roi_changed(self) -> None:
+        pos = self._roi_widget.pos()
+        size = self._roi_widget.size()
+        self.pipeline.set_roi(ROI(int(pos.x()), int(pos.y()), int(size.x()), int(size.y())))
+
+    def _update_tracker_cfg(self) -> None:
+        self.tracker.config.mode = self._mode_combo.currentText()  # type: ignore[assignment]
+        self.tracker.config.auto_threshold = self._auto_thresh_cb.isChecked()
+        self.tracker.config.suppress_glint = self._glint_cb.isChecked()
+        self.tracker.config.threshold_offset = float(self._offset_spin.value())
+        self.tracker.config.manual_threshold = int(self._manual_thresh_spin.value())
+
+    def _update_trigger_cfg(self) -> None:
+        self.trigger_sm.config.metric = self._metric_combo.currentText()  # type: ignore[assignment]
+        self.trigger_sm.config.direction = self._dir_combo.currentText()  # type: ignore[assignment]
+        self.trigger_sm.config.threshold_on = float(self._thresh_on_spin.value())
+        self.trigger_sm.config.threshold_off = float(self._thresh_off_spin.value())
+        self.trigger_sm.config.dwell_frames = int(self._dwell_spin.value())
+        self.trigger_sm.config.refractory_s = float(self._refrac_spin.value())
+        self._line_on.setValue(self.trigger_sm.config.threshold_on)
+        self._line_off.setValue(self.trigger_sm.config.threshold_off)
+
+    def _on_pause_toggled(self, checked: bool) -> None:
+        if isinstance(self.source, FolderReplaySource):
+            self.source.paused = checked
+            self._pause_btn.setText("Resume" if checked else "Pause")
+
+    def _on_packet(self, pkt: PipelinePacket) -> None:
+        with self._latest_lock:
+            self._latest_packet = pkt
+        with self._trace_lock:
+            t = pkt.trigger.timestamp_s
+            self._times.append(t)
+            self._raw_vals.append(pkt.trigger.raw_area_px)
+            self._smooth_vals.append(pkt.trigger.metric_value)
+            if pkt.trigger.fired:
+                self._total_triggers += 1
+                self._trigger_times.append(t)
+                self._trigger_vals.append(pkt.trigger.metric_value)
+
+    def _refresh_ui(self) -> None:
+        with self._latest_lock:
+            pkt = self._latest_packet
+        if pkt is None:
+            return
+
+        img = pkt.frame.image
+        self._img_item.setImage(img, autoLevels=False, levels=(0, 255))
+
+        m = pkt.measurement
+        if m.debug_mask is not None:
+            self._mask_item.setImage(m.debug_mask, autoLevels=False, levels=(0, 255))
+
+        if m.valid:
+            theta = np.linspace(0, 2.0 * math.pi, 64)
+            a = m.major_axis * 0.5
+            b = m.minor_axis * 0.5
+            ang = math.radians(m.angle_deg)
+            cos_a, sin_a = math.cos(ang), math.sin(ang)
+            ex = m.center_x + a * np.cos(theta) * cos_a - b * np.sin(theta) * sin_a
+            ey = m.center_y + a * np.cos(theta) * sin_a + b * np.sin(theta) * cos_a
+            self._ellipse_curve.setData(ex, ey)
+            self._center_scatter.setData([m.center_x], [m.center_y])
+        else:
+            self._ellipse_curve.setData([], [])
+            self._center_scatter.setData([], [])
+
+        with self._trace_lock:
+            times = np.array(self._times, dtype=float)
+            raw = np.array(self._raw_vals, dtype=float)
+            smooth = np.array(self._smooth_vals, dtype=float)
+            tt = np.array(self._trigger_times, dtype=float)
+            tv = np.array(self._trigger_vals, dtype=float)
+            n_trig = self._total_triggers
+
+        if times.size > 0:
+            if self.trigger_sm.config.metric == "area_px":
+                self._raw_curve.setData(times, raw)
+            else:
+                self._raw_curve.setData([], [])
+            self._smooth_curve.setData(times, smooth)
+            if tt.size > 0:
+                min_t = times[0]
+                keep = tt >= min_t
+                self._trig_scatter.setData(tt[keep], tv[keep])
+
+        status = (
+            f"Frame {m.frame_index} ({pkt.frame.source_name}) | "
+            f"Track: {m.processing_ms:.2f} ms | "
+            f"Area: {m.area_px:.1f} px² | "
+            f"Conf: {m.confidence:.2f} | "
+            f"Blink: {pkt.trigger.is_blink} | "
+            f"Triggers: {n_trig} | "
+            f"Dropped: {self.pipeline.dropped_frames}"
+        )
+        self._status_label.setText(status)
+
+    def closeEvent(self, event) -> None:
+        self._ui_timer.stop()
+        self.pipeline.stop()
+        super().closeEvent(event)
+
+
+def launch_gui(
+    source: FrameSource,
+    tracker: ClassicalPupilTracker,
+    trigger_sm: TriggerStateMachine,
+    trigger_out: Optional[TriggerOutput] = None,
+    initial_roi: Optional[ROI] = None,
+    csv_path: Optional[str] = None,
+) -> int:
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    win = PupilTrackerWindow(
+        source=source,
+        tracker=tracker,
+        trigger_sm=trigger_sm,
+        trigger_out=trigger_out,
+        initial_roi=initial_roi,
+        csv_path=csv_path,
+    )
+    win.show()
+    return app.exec()

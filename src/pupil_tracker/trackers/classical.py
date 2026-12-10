@@ -1,0 +1,252 @@
+"""Fast classical CV pupil tracker supporting both 2P bright-pupil and IR dark-pupil modes."""
+
+from __future__ import annotations
+
+import math
+import time
+from dataclasses import dataclass
+from typing import Literal, Optional
+
+import cv2
+import numpy as np
+
+from pupil_tracker.types import Frame, PupilMeasurement, ROI
+from .base import PupilTracker
+
+PupilMode = Literal["bright", "dark"]
+
+
+@dataclass
+class ClassicalTrackerConfig:
+    """Tunable parameters for ClassicalPupilTracker."""
+
+    mode: PupilMode = "bright"  # "bright" for 2P retroreflection, "dark" for standard IR
+    auto_threshold: bool = True
+    manual_threshold: int = 55  # used when auto_threshold=False
+    threshold_offset: float = 12.0  # offset above iris (bright) or below iris (dark) in auto mode
+    blur_ksize: int = 5  # odd Gaussian kernel size (0 or 1 disables)
+    morph_ksize: int = 3  # morphological open/close kernel size
+    glint_threshold: int = 225  # intensity above which pixels are treated as specular glint
+    suppress_glint: bool = True
+    min_area_px: float = 35.0
+    max_area_px: float = 6000.0
+    min_circularity: float = 0.45
+    min_aspect_ratio: float = 0.55
+    exclude_border_touching: bool = True
+    use_convex_hull: bool = True
+    return_debug_mask: bool = False
+
+
+class ClassicalPupilTracker(PupilTracker):
+    """Sub-millisecond classical CV pupil detector + ellipse fitter.
+
+    In 2P bright-pupil mode, the pupil appears as a bright circular island surrounded
+    by a dark iris ring inside the eye ROI. Excluding border-touching blobs removes
+    bright fur/eyelid regions at the edges of the ROI, while glint suppression prevents
+    specular corneal reflections from distorting the fitted ellipse.
+    """
+
+    def __init__(self, config: Optional[ClassicalTrackerConfig] = None) -> None:
+        self.config = config or ClassicalTrackerConfig()
+        self._last_center_roi: Optional[tuple[float, float]] = None
+
+    def reset(self) -> None:
+        self._last_center_roi = None
+
+    def track(self, frame: Frame, roi: Optional[ROI] = None) -> PupilMeasurement:
+        t0 = time.perf_counter()
+        cfg = self.config
+        img = frame.image
+        h_full, w_full = img.shape[:2]
+
+        if roi is None:
+            c_roi = ROI(0, 0, w_full, h_full)
+            crop = img
+        else:
+            c_roi = roi.clamp(w_full, h_full)
+            crop = img[c_roi.y : c_roi.y + c_roi.h, c_roi.x : c_roi.x + c_roi.w]
+
+        rh, rw = crop.shape[:2]
+        if rh < 10 or rw < 10:
+            return PupilMeasurement(
+                frame_index=frame.index,
+                timestamp_s=frame.timestamp_s,
+                valid=False,
+                processing_ms=(time.perf_counter() - t0) * 1000.0,
+                reason="roi_too_small",
+            )
+
+        work = crop.copy()
+
+        # 1. Glint suppression
+        if cfg.suppress_glint:
+            glint_mask = (work >= cfg.glint_threshold).astype(np.uint8) * 255
+            if np.any(glint_mask):
+                # Only inpaint small specular glints, not huge bright fur regions
+                n_labels, labels, stats, _ = cv2.connectedComponentsWithStats(glint_mask)
+                small_glint = np.zeros_like(glint_mask)
+                max_glint_area = max(16, int(0.03 * rw * rh))
+                for lbl in range(1, n_labels):
+                    if stats[lbl, cv2.CC_STAT_AREA] <= max_glint_area:
+                        small_glint[labels == lbl] = 255
+                if np.any(small_glint):
+                    small_glint = cv2.dilate(small_glint, np.ones((3, 3), np.uint8), iterations=1)
+                    work = cv2.inpaint(work, small_glint, inpaintRadius=3, flags=cv2.INPAINT_TELEA)
+
+        # 2. Mild denoising
+        k = cfg.blur_ksize
+        if k >= 3:
+            if k % 2 == 0:
+                k += 1
+            blurred = cv2.GaussianBlur(work, (k, k), 0)
+        else:
+            blurred = work
+
+        # 3. Thresholding
+        mask = self._segment(blurred)
+
+        # 4. Morphological cleanup
+        mk = cfg.morph_ksize
+        if mk >= 3:
+            kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (mk, mk))
+            mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
+            mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
+
+        # 5. Candidate contour scoring (RETR_TREE so we can keep foreground islands inside
+        # a dark iris hole while skipping the dark iris hole contours themselves)
+        contours, hierarchy = cv2.findContours(mask, cv2.RETR_TREE, cv2.CHAIN_APPROX_NONE)
+        ref_cx, ref_cy = (
+            self._last_center_roi if self._last_center_roi is not None else (rw * 0.5, rh * 0.5)
+        )
+        max_dist = math.hypot(rw, rh)
+
+        best_score = -1.0
+        best_ellipse = None
+        best_area = 0.0
+        best_conf = 0.0
+
+        hier = hierarchy[0] if hierarchy is not None else None
+        for idx, cnt in enumerate(contours):
+            if hier is not None:
+                # Even hierarchy depth = foreground (255) blob; odd depth = background (0) hole
+                depth = 0
+                parent = int(hier[idx][3])
+                while parent != -1:
+                    depth += 1
+                    parent = int(hier[parent][3])
+                if depth % 2 == 1:
+                    continue
+            if len(cnt) < 5:
+                continue
+            x, y, bw, bh = cv2.boundingRect(cnt)
+            if cfg.exclude_border_touching:
+                if x <= 1 or y <= 1 or (x + bw) >= (rw - 1) or (y + bh) >= (rh - 1):
+                    continue
+
+            fit_pts = cv2.convexHull(cnt) if cfg.use_convex_hull else cnt
+            if len(fit_pts) < 5:
+                continue
+
+            area = cv2.contourArea(fit_pts)
+            if area < cfg.min_area_px or area > cfg.max_area_px:
+                continue
+
+            perim = cv2.arcLength(fit_pts, True)
+            if perim <= 0:
+                continue
+            circularity = (4.0 * math.pi * area) / (perim * perim)
+            if circularity < cfg.min_circularity:
+                continue
+
+            try:
+                (ecx, ecy), (ax1, ax2), angle = cv2.fitEllipse(fit_pts)
+            except cv2.error:
+                continue
+
+            # Ensure this contour encloses foreground (pupil) rather than a background hole (iris)
+            icx, icy = int(round(ecx)), int(round(ecy))
+            if not (0 <= icx < rw and 0 <= icy < rh and mask[icy, icx] > 0):
+                continue
+
+            major = max(ax1, ax2)
+            minor = min(ax1, ax2)
+            if major <= 1.0 or minor <= 1.0:
+                continue
+            aspect = minor / major
+            if aspect < cfg.min_aspect_ratio:
+                continue
+
+            ellipse_area = math.pi * (major * 0.5) * (minor * 0.5)
+            if ellipse_area < cfg.min_area_px or ellipse_area > cfg.max_area_px:
+                continue
+
+            # Fill consistency: how well contour area matches fitted ellipse area
+            fill_ratio = min(area, ellipse_area) / max(area, ellipse_area)
+            # Proximity to ROI center / previous center
+            dist_norm = math.hypot(ecx - ref_cx, ecy - ref_cy) / max(max_dist, 1.0)
+            proximity = max(0.0, 1.0 - 2.0 * dist_norm)
+
+            confidence = float(
+                np.clip(0.45 * min(circularity, 1.0) + 0.35 * fill_ratio + 0.20 * aspect, 0.0, 1.0)
+            )
+            score = confidence * (0.6 + 0.4 * proximity)
+
+            if score > best_score:
+                best_score = score
+                best_ellipse = (ecx, ecy, major, minor, angle)
+                best_area = ellipse_area
+                best_conf = confidence
+
+        proc_ms = (time.perf_counter() - t0) * 1000.0
+
+        if best_ellipse is None:
+            return PupilMeasurement(
+                frame_index=frame.index,
+                timestamp_s=frame.timestamp_s,
+                valid=False,
+                processing_ms=proc_ms,
+                reason="no_valid_candidate",
+                debug_mask=mask if cfg.return_debug_mask else None,
+            )
+
+        ecx, ecy, major, minor, angle = best_ellipse
+        self._last_center_roi = (ecx, ecy)
+
+        return PupilMeasurement(
+            frame_index=frame.index,
+            timestamp_s=frame.timestamp_s,
+            valid=True,
+            center_x=float(c_roi.x + ecx),
+            center_y=float(c_roi.y + ecy),
+            major_axis=float(major),
+            minor_axis=float(minor),
+            angle_deg=float(angle),
+            area_px=float(best_area),
+            confidence=best_conf,
+            processing_ms=proc_ms,
+            reason="ok",
+            debug_mask=mask if cfg.return_debug_mask else None,
+        )
+
+    def _segment(self, blurred: np.ndarray) -> np.ndarray:
+        cfg = self.config
+        if not cfg.auto_threshold:
+            thresh_val = cfg.manual_threshold
+        else:
+            # Estimate iris background intensity from the central region of the ROI
+            h, w = blurred.shape
+            cy0, cy1 = int(h * 0.15), int(h * 0.85)
+            cx0, cx1 = int(w * 0.15), int(w * 0.85)
+            center_patch = blurred[cy0:cy1, cx0:cx1]
+            if cfg.mode == "bright":
+                # Dark iris dominates the lower percentiles inside the eyeball
+                iris_level = float(np.percentile(center_patch, 25))
+                thresh_val = int(np.clip(iris_level + cfg.threshold_offset, 5, 250))
+            else:
+                # Dark pupil is significantly darker than the iris
+                iris_level = float(np.percentile(center_patch, 50))
+                thresh_val = int(np.clip(iris_level - cfg.threshold_offset, 5, 250))
+
+        thresh_type = cv2.THRESH_BINARY if cfg.mode == "bright" else cv2.THRESH_BINARY_INV
+        _, mask = cv2.threshold(blurred, thresh_val, 255, thresh_type)
+        return mask
