@@ -54,6 +54,7 @@ class PupilTrackerWindow(QtWidgets.QMainWindow):
         self._trigger_vals: deque[float] = deque(maxlen=100)
         self._total_triggers = 0
         self._cam_range_locked: Optional[tuple[int, int]] = None
+        self._zoom_range_locked: Optional[tuple[int, int]] = None
         self._trace_ymax: float = 600.0
 
         self.pipeline = RealTimePipeline(
@@ -79,7 +80,10 @@ class PupilTrackerWindow(QtWidgets.QMainWindow):
         self.setCentralWidget(central)
         root_layout = QtWidgets.QHBoxLayout(central)
 
-        # --- Left: Live camera + transparent green mask overlay + ROI + fitted pupil ---
+        # --- Left: Live camera + zoomed-in ROI crop with transparent green mask overlay ---
+        left_splitter = QtWidgets.QSplitter(QtCore.Qt.Orientation.Vertical)
+        root_layout.addWidget(left_splitter, stretch=3)
+
         self._cam_view = pg.PlotWidget(title="Live Stream (drag/resize yellow ROI around eye)")
         self._cam_view.setAspectLocked(True)
         self._cam_view.invertY(True)
@@ -118,7 +122,23 @@ class PupilTrackerWindow(QtWidgets.QMainWindow):
         )
         self._center_scatter.setZValue(25)
         self._cam_view.addItem(self._center_scatter)
-        root_layout.addWidget(self._cam_view, stretch=3)
+        left_splitter.addWidget(self._cam_view)
+
+        # Bottom-left: Zoomed-in ROI eye close-up with transparent green mask + pupil overlay
+        self._zoom_view = pg.PlotWidget(title="Zoomed Eye ROI + Segmentation Mask")
+        self._zoom_view.setAspectLocked(True)
+        self._zoom_view.invertY(True)
+        self._zoom_view.enableAutoRange(False, False)
+        self._zoom_view.hideButtons()
+        self._zoom_img_item = pg.ImageItem()
+        self._zoom_view.addItem(self._zoom_img_item)
+        self._zoom_mask_item = pg.ImageItem()
+        self._zoom_mask_item.setZValue(5)
+        self._zoom_view.addItem(self._zoom_mask_item)
+        self._zoom_ellipse_curve = self._zoom_view.plot(pen=pg.mkPen("#00ff66", width=2))
+        self._zoom_ellipse_curve.setZValue(10)
+        left_splitter.addWidget(self._zoom_view)
+        left_splitter.setSizes([480, 260])
 
         # --- Right: Live pupil trace + controls ---
         right_panel = QtWidgets.QVBoxLayout()
@@ -317,6 +337,7 @@ class PupilTrackerWindow(QtWidgets.QMainWindow):
     def _on_mask_overlay_toggled(self, checked: bool) -> None:
         self.tracker.config.return_debug_mask = checked
         self._mask_overlay_item.setVisible(checked)
+        self._zoom_mask_item.setVisible(checked)
 
     def _sync_threshold_labels(self) -> None:
         metric = self.trigger_sm.config.metric
@@ -431,17 +452,32 @@ class PupilTrackerWindow(QtWidgets.QMainWindow):
                 self._roi_widget.blockSignals(False)
 
         m = pkt.measurement
-        if self._mask_overlay_cb.isChecked() and m.debug_mask is not None and pkt.roi is not None:
+        roi = pkt.roi
+        if roi is not None:
+            c_roi = roi.clamp(iw, ih)
+            crop = img[c_roi.y : c_roi.y + c_roi.h, c_roi.x : c_roi.x + c_roi.w]
+            zh, zw = crop.shape[:2]
+            if self._zoom_range_locked != (zw, zh):
+                self._zoom_view.setRange(xRange=(0, zw), yRange=(0, zh), padding=0.0)
+                self._zoom_range_locked = (zw, zh)
+            self._zoom_img_item.setImage(crop, autoLevels=False, levels=(0, 255))
+        else:
+            c_roi = None
+
+        if self._mask_overlay_cb.isChecked() and m.debug_mask is not None and c_roi is not None:
             mh, mw = m.debug_mask.shape[:2]
             rgba = np.zeros((mh, mw, 4), dtype=np.uint8)
             rgba[m.debug_mask > 0] = (0, 255, 100, 90)
             self._mask_overlay_item.setImage(rgba, autoLevels=False)
             self._mask_overlay_item.setRect(
-                QtCore.QRectF(pkt.roi.x, pkt.roi.y, pkt.roi.w, pkt.roi.h)
+                QtCore.QRectF(c_roi.x, c_roi.y, c_roi.w, c_roi.h)
             )
             self._mask_overlay_item.setVisible(True)
+            self._zoom_mask_item.setImage(rgba, autoLevels=False)
+            self._zoom_mask_item.setVisible(True)
         else:
             self._mask_overlay_item.setVisible(False)
+            self._zoom_mask_item.setVisible(False)
 
         if (
             self.tracker.config.use_eyeball_mask
@@ -466,9 +502,14 @@ class PupilTrackerWindow(QtWidgets.QMainWindow):
             ey = m.center_y + a * np.cos(theta) * sin_a + b * np.sin(theta) * cos_a
             self._ellipse_curve.setData(ex, ey)
             self._center_scatter.setData([m.center_x], [m.center_y])
+            if c_roi is not None:
+                self._zoom_ellipse_curve.setData(ex - c_roi.x, ey - c_roi.y)
+            else:
+                self._zoom_ellipse_curve.setData([], [])
         else:
             self._ellipse_curve.setData([], [])
             self._center_scatter.setData([], [])
+            self._zoom_ellipse_curve.setData([], [])
 
         with self._trace_lock:
             times = np.array(self._times, dtype=float)
