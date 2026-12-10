@@ -69,7 +69,7 @@ class ClassicalTrackerConfig:
     glint_persistence_frames: int = 15  # keep suppressing persistent glint location for N frames if it dims
     suppress_glint: bool = True
     min_area_px: float = 40.0
-    max_area_px: float = 6000.0
+    max_area_px: float = 25000.0  # scales to both wide-field and zoomed-in eye cameras
     small_rim_reject_area_px: float = 250.0  # reject small eyelid/tear-duct blobs touching eye_mask rim
     min_circularity: float = 0.45
     min_aspect_ratio: float = 0.55
@@ -285,9 +285,10 @@ class ClassicalPupilTracker(PupilTracker):
                 if dark_tot >= 25:
                     d_otsu, d_p05, _, d_p75, _ = _otsu_and_percentiles_from_hist(dark_hist, dark_tot)
                     midpoint = 0.5 * (d_p05 + d_p75)
-                    thresh_val = min(d_otsu, midpoint, d_p75 - cfg.threshold_offset)
+                    # Floor at d_p05 + 10 so maximally dilated dark pupils (where p75 is also pupil) never vanish
+                    thresh_val = max(d_p05 + 10.0, min(d_otsu, midpoint, d_p75 - cfg.threshold_offset))
                 else:
-                    thresh_val = min(otsu_t, p75 - cfg.threshold_offset)
+                    thresh_val = max(p05 + 10.0, min(otsu_t, p75 - cfg.threshold_offset))
 
         t_int = int(round(min(254.0, max(1.0, thresh_val))))
         ttype = cv2.THRESH_BINARY if cfg.mode == "bright" else cv2.THRESH_BINARY_INV
