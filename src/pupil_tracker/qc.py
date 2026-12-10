@@ -381,4 +381,94 @@ def run_qc(
         montage = np.vstack(grid_rows)
         cv2.imwrite(str(out_dir / "qc_montage.png"), montage)
 
+    _render_summary_plots(records, summary, out_dir / "qc_summary_plots.png")
     return summary
+
+
+def _render_summary_plots(
+    records: list[FrameQC],
+    summary: dict[str, float],
+    out_path: Path,
+) -> None:
+    """Render a 3-panel QC summary figure (time series, GT vs Pred scatter, latency histogram)."""
+    W, H = 1650, 520
+    canvas = np.full((H, W, 3), 20, dtype=np.uint8)
+    pad_t, pad_b, pad_l, pad_r = 55, 55, 65, 25
+
+    def _draw_panel_box(x0: int, y0: int, x1: int, y1: int, title: str, xlabel: str, ylabel: str):
+        cv2.rectangle(canvas, (x0, y0), (x1, y1), (32, 32, 36), -1)
+        cv2.rectangle(canvas, (x0, y0), (x1, y1), (90, 90, 100), 1)
+        cv2.putText(canvas, title, (x0, y0 - 16), cv2.FONT_HERSHEY_SIMPLEX, 0.58, (240, 240, 240), 1, cv2.LINE_AA)
+        cv2.putText(canvas, xlabel, ((x0 + x1) // 2 - 45, y1 + 36), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (180, 180, 185), 1, cv2.LINE_AA)
+        cv2.putText(canvas, ylabel, (x0 - 55, y0 + 15), cv2.FONT_HERSHEY_SIMPLEX, 0.44, (180, 180, 185), 1, cv2.LINE_AA)
+
+    # Panel 1: Time series (GT red vs Pred cyan)
+    p1 = (pad_l, pad_t, 760, H - pad_b)
+    _draw_panel_box(*p1, "Pupil Area Trace: Ground Truth (Red) vs Predicted (Cyan)", "Frame Index", "px^2")
+    n = max(1, len(records))
+    gt_vals = np.array([r.gt_area for r in records], dtype=float)
+    pr_vals = np.array([r.pred_area if r.pred_valid else np.nan for r in records], dtype=float)
+    finite_all = np.concatenate([gt_vals[np.isfinite(gt_vals)], pr_vals[np.isfinite(pr_vals)]])
+    ymax = max(500.0, float(np.max(finite_all)) * 1.08) if finite_all.size else 2500.0
+    x0, y0, x1, y1 = p1
+    pw, ph = x1 - x0, y1 - y0
+    for frac in (0.0, 0.25, 0.5, 0.75, 1.0):
+        yy = int(y1 - frac * ph)
+        cv2.line(canvas, (x0, yy), (x1, yy), (48, 48, 54), 1)
+        cv2.putText(canvas, f"{frac * ymax:.0f}", (x0 - 52, yy + 4), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (160, 160, 165), 1, cv2.LINE_AA)
+
+    def _draw_trace(vals: np.ndarray, color: tuple[int, int, int], thickness: int):
+        prev = None
+        for i, v in enumerate(vals):
+            if not np.isfinite(v):
+                prev = None
+                continue
+            px = int(x0 + (i / max(n - 1, 1)) * pw)
+            py = int(y1 - np.clip(v / ymax, 0.0, 1.0) * ph)
+            if prev is not None:
+                cv2.line(canvas, prev, (px, py), color, thickness, cv2.LINE_AA)
+            prev = (px, py)
+
+    _draw_trace(gt_vals, (80, 80, 240), 2)
+    _draw_trace(pr_vals, (240, 220, 40), 1)
+
+    # Panel 2: Scatter GT vs Pred
+    p2 = (835, pad_t, 1215, H - pad_b)
+    r_val = summary.get("pearson_r", float("nan"))
+    r2_val = summary.get("r2", float("nan"))
+    _draw_panel_box(*p2, f"GT vs Pred Area (r={r_val:.3f}, R2={r2_val:.3f})", "GT Area (px^2)", "Pred")
+    x0, y0, x1, y1 = p2
+    pw, ph = x1 - x0, y1 - y0
+    cv2.line(canvas, (x0, y1), (x1, y0), (110, 110, 120), 1, cv2.LINE_AA)
+    for r in records:
+        if r.pred_valid and np.isfinite(r.gt_area) and np.isfinite(r.pred_area):
+            px = int(x0 + np.clip(r.gt_area / ymax, 0.0, 1.0) * pw)
+            py = int(y1 - np.clip(r.pred_area / ymax, 0.0, 1.0) * ph)
+            cv2.circle(canvas, (px, py), 2, (235, 210, 50), -1)
+    cv2.putText(canvas, f"0", (x0 - 15, y1 + 16), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (160, 160, 165), 1, cv2.LINE_AA)
+    cv2.putText(canvas, f"{ymax:.0f}", (x1 - 35, y1 + 16), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (160, 160, 165), 1, cv2.LINE_AA)
+
+    # Panel 3: Processing Latency Histogram
+    p3 = (1285, pad_t, W - pad_r, H - pad_b)
+    med_ms = summary.get("median_ms", 0.0)
+    max_ms = summary.get("max_ms", 0.0)
+    _draw_panel_box(*p3, f"Latency (med={med_ms:.2f}ms, max={max_ms:.2f}ms)", "Time (ms)", "Count")
+    x0, y0, x1, y1 = p3
+    pw, ph = x1 - x0, y1 - y0
+    lat = np.array([r.total_ms for r in records], dtype=float)
+    xmax_ms = max(3.0, math.ceil(float(np.max(lat)) * 2.0) / 2.0) if lat.size else 5.0
+    counts, edges = np.histogram(lat, bins=30, range=(0.0, xmax_ms))
+    cmax = max(1, int(counts.max()))
+    for bi, c in enumerate(counts):
+        bx0 = int(x0 + (edges[bi] / xmax_ms) * pw)
+        bx1 = int(x0 + (edges[bi + 1] / xmax_ms) * pw) - 1
+        by = int(y1 - (c / cmax) * (ph * 0.92))
+        cv2.rectangle(canvas, (bx0, by), (max(bx0, bx1), y1), (80, 210, 120), -1)
+    # Median line
+    mx = int(x0 + (med_ms / xmax_ms) * pw)
+    cv2.line(canvas, (mx, y0), (mx, y1), (80, 100, 255), 2)
+    for tick in (0.0, xmax_ms * 0.5, xmax_ms):
+        tx = int(x0 + (tick / xmax_ms) * pw)
+        cv2.putText(canvas, f"{tick:.1f}", (tx - 12, y1 + 16), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (160, 160, 165), 1, cv2.LINE_AA)
+
+    cv2.imwrite(str(out_path), canvas)
