@@ -54,21 +54,22 @@ class ClassicalTrackerConfig:
     mode: PupilMode = "bright"  # "bright" for 2P retroreflection, "dark" for standard IR
     use_eyeball_mask: bool = True  # Stage 1: track eyeball circle and mask out surrounding fur
     eyeball_radius_fracs: tuple[float, ...] = (0.25, 0.28, 0.32, 0.38)
-    eyeball_mask_shrink: float = 0.82  # shrink detected eyeball radius to stay cleanly inside eyelid rim
+    eyeball_mask_shrink: float = 0.82  # tight inside eyeball rim; small rim slivers rejected separately
     eyeball_glare_clip: float = 130.0  # clip bright fur glare before eyeball matched filtering
-    eyeball_smooth_alpha: float = 0.35  # temporal EMA smoothing on eyeball circle
-    eyeball_update_every: int = 3  # re-run eyeball matched filter every N frames (reduces CPU jitter)
+    eyeball_smooth_alpha: float = 0.45  # responsive EMA smoothing on eyeball circle
+    eyeball_update_every: int = 2  # run fast 4x eyeball search every 2 frames (~1.0 ms median)
     auto_threshold: bool = True
     manual_threshold: int = 55  # used when auto_threshold=False
     threshold_offset: float = 14.0  # minimum contrast floor above iris (bright) or below iris (dark)
     blur_ksize: int = 5  # odd Gaussian kernel size (0 or 1 disables)
-    morph_ksize: int = 5  # morphological open/close kernel size to suppress stray specks
+    morph_ksize: int = 5  # 5x5 opening suppresses glint/rim fragments cleanly
     glint_threshold: int = 190  # intensity above which small spots inside eyeball are treated as glint
     glint_dilate_px: int = 4  # halo dilation radius around glint core before ring-median fill
     glint_persistence_frames: int = 15  # keep suppressing persistent glint location for N frames if it dims
     suppress_glint: bool = True
-    min_area_px: float = 45.0
+    min_area_px: float = 40.0
     max_area_px: float = 6000.0
+    small_rim_reject_area_px: float = 250.0  # reject small eyelid/tear-duct blobs touching eye_mask rim
     min_circularity: float = 0.45
     min_aspect_ratio: float = 0.55
     use_convex_hull: bool = True
@@ -337,7 +338,8 @@ class ClassicalPupilTracker(PupilTracker):
             mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, k_close)
 
         # Stage 2c: Score candidate contours & fit ellipse
-        best = self._find_best_candidate(mask, ex, ey, er)
+        mask_r = max(6.0, er * cfg.eyeball_mask_shrink) if cfg.use_eyeball_mask else min(rw, rh) * 0.45
+        best = self._find_best_candidate(mask, ex, ey, mask_r)
         proc_ms = (time.perf_counter() - t0) * 1000.0
 
         if best is None:
@@ -426,8 +428,14 @@ class ClassicalPupilTracker(PupilTracker):
             if ellipse_area < cfg.min_area_px or ellipse_area > cfg.max_area_px:
                 continue
 
+            # Reject small eyelid/tear-duct reflections sitting on the outer rim of the eyeball mask,
+            # while allowing genuinely large dilated pupils to approach the rim.
+            dist_center = math.hypot(ecx - ex, ecy - ey)
+            if ellipse_area < cfg.small_rim_reject_area_px and (dist_center + minor * 0.5) >= (er - 2.0):
+                continue
+
             fill_ratio = min(area, ellipse_area) / max(area, ellipse_area)
-            dist_norm = math.hypot(ecx - ex, ecy - ey) / max_dist
+            dist_norm = dist_center / max_dist
             proximity = max(0.0, 1.0 - dist_norm)
 
             confidence = float(
